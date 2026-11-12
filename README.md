@@ -8,11 +8,11 @@ To maintain compliance with the **GPL/LGPL license requirements** (due to the us
 
 ## About Gotedo Impress
 
-`Gotedo Impress` is a presentation software from the Gotedo Platform which enables easy multi-projector management of media presentations in churches or businesses. Media types supported by Gotedo Impress include: a wide range of video formats, a wide range of image formats, PowerPoint presentations, Document files such Microsoft Word files, PDF files, etc.
+`Gotedo Impress` is a presentation software from the Gotedo Platform which enables easy multi-projector management of media presentations in organisations or businesses. Media types supported by Gotedo Impress include: a wide range of video formats, a wide range of image formats, PowerPoint presentations, Document files such Microsoft Word files, PDF files, etc.
 
 At the core of Gotedo Impress is the ability to manage media on multiple projectors or monitors independently and simultaneously. For example, you can have a Bible verse displayed on Projector A, a video playing on Projector B, and a PowerPoint slideshow live on Projector C. Gotedo Impress will give you the ability to control each media on each projector independently and simultaneously.
 
-Gotedo Impress is free to use by individual users, churches, and businesses. You can learn more about Gotedo at https://about.gotedo.com/en/products/gotedo-impress.
+Gotedo Impress is free to use by individual users, organisations, and businesses. You can learn more about Gotedo at https://about.gotedo.com/en/products/gotedo-impress.
 
 ---
 
