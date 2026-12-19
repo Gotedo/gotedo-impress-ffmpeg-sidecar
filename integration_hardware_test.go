@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -890,6 +891,46 @@ func TestIntegration_VideoScreenshotExtractionAndDiskWrite(t *testing.T) {
 	}
 
 	t.Logf("[SCREENSHOT SUCCESS] Thumbnail saved for visual inspection! Find it here:\n👉 %s", outputPath)
+}
+
+// Poster JPEGs must account for non-square source pixels because JPEG does
+// not preserve the MP4 sample aspect ratio metadata.
+func TestIntegration_AnamorphicScreenshotUsesDisplayAspectRatio(t *testing.T) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg CLI is unavailable for the anamorphic screenshot fixture")
+	}
+
+	mediaPath := filepath.Join(t.TempDir(), "anamorphic.mp4")
+	command := exec.Command(ffmpegPath,
+		"-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "testsrc2=size=720x480:rate=10",
+		"-vf", "setsar=32/27", "-t", "4", "-an",
+		"-c:v", "libx264", "-g", "10", "-bf", "0", "-pix_fmt", "yuv420p", "-y", mediaPath,
+	)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Skipf("could not create anamorphic screenshot fixture with ffmpeg: %v (%s)", err, strings.TrimSpace(string(output)))
+	}
+
+	client, _, cleanup := setupRealHardwareTestServer(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	resp, err := client.GetVideoScreenshot(ctx, &proto.ScreenshotRequest{
+		FilePath: mediaPath,
+		TimeMs:   1500,
+	})
+	if err != nil {
+		t.Fatalf("anamorphic screenshot extraction failed: %v", err)
+	}
+	config, err := jpeg.DecodeConfig(bytes.NewReader(resp.GetImageData()))
+	if err != nil {
+		t.Fatalf("anamorphic screenshot is not a valid JPEG: %v", err)
+	}
+	if config.Width != 854 || config.Height != 480 {
+		t.Fatalf("screenshot did not normalize sample aspect ratio: got %dx%d, want 854x480", config.Width, config.Height)
+	}
 }
 
 // HDR screenshots are JPEG/SDR by API contract, but must pass through the

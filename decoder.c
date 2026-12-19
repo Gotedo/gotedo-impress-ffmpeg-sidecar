@@ -1,6 +1,7 @@
 #define MA_NO_VERSIONING
 #define MINIAUDIO_IMPLEMENTATION
 #include "decoder.h"
+#include <limits.h>
 #if defined(__APPLE__)
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -3513,7 +3514,35 @@ int extract_video_screenshot(const char *file_path, int64_t time_ms, uint8_t **o
     result = -7;
     goto cleanup;
   }
-  enc_ctx->width = frame->width;
+  AVRational sample_aspect_ratio = frame->sample_aspect_ratio;
+  if (sample_aspect_ratio.num <= 0 || sample_aspect_ratio.den <= 0)
+  {
+    sample_aspect_ratio = stream->sample_aspect_ratio;
+  }
+  if (sample_aspect_ratio.num <= 0 || sample_aspect_ratio.den <= 0)
+  {
+    sample_aspect_ratio = codec_par->sample_aspect_ratio;
+  }
+  if (sample_aspect_ratio.num <= 0 || sample_aspect_ratio.den <= 0)
+  {
+    sample_aspect_ratio = (AVRational){1, 1};
+  }
+
+  /* JPEG has square pixels, so convert anamorphic source frames to their
+   * display width before encoding. Keep the width even for 4:2:0 JPEG. */
+  int64_t display_width = av_rescale_rnd(frame->width, sample_aspect_ratio.num,
+                                         sample_aspect_ratio.den, AV_ROUND_NEAR_INF);
+  if (display_width > 0 && (display_width & 1))
+  {
+    display_width++;
+  }
+  if (display_width < 2 || display_width > INT_MAX)
+  {
+    result = -7;
+    goto cleanup;
+  }
+
+  enc_ctx->width = (int)display_width;
   enc_ctx->height = frame->height;
   enc_ctx->pix_fmt = AV_PIX_FMT_YUVJ420P;
   enc_ctx->time_base = (AVRational){1, 25};
@@ -3552,7 +3581,7 @@ int extract_video_screenshot(const char *file_path, int64_t time_ms, uint8_t **o
 
     int tone_map_ret = tone_map_hdr_frame(&hdr_graph, &hdr_source, &hdr_sink,
                                           frame, output_frame, stream->time_base,
-                                          frame->width, frame->height,
+                                          enc_ctx->width, enc_ctx->height,
                                           enc_ctx->color_range, enc_ctx->pix_fmt,
                                           0, NULL);
     if (tone_map_ret < 0)
@@ -3565,7 +3594,7 @@ int extract_video_screenshot(const char *file_path, int64_t time_ms, uint8_t **o
   else
   {
     sws_ctx = sws_getContext(frame->width, frame->height, (enum AVPixelFormat)frame->format,
-                             frame->width, frame->height, enc_ctx->pix_fmt,
+                             enc_ctx->width, enc_ctx->height, enc_ctx->pix_fmt,
                              SWS_BILINEAR, NULL, NULL, NULL);
     if (!sws_ctx)
     {
@@ -3585,8 +3614,8 @@ int extract_video_screenshot(const char *file_path, int64_t time_ms, uint8_t **o
                              dst_table, dst_range, 0, 1 << 16, 1 << 16);
 
     output_frame->format = enc_ctx->pix_fmt;
-    output_frame->width = frame->width;
-    output_frame->height = frame->height;
+    output_frame->width = enc_ctx->width;
+    output_frame->height = enc_ctx->height;
     output_frame->pts = frame->pts;
     if (av_frame_get_buffer(output_frame, 32) < 0 ||
         sws_scale(sws_ctx, (const uint8_t *const *)frame->data, frame->linesize,
