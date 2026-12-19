@@ -2,6 +2,14 @@ package main
 
 /*
 #include "decoder.h"
+
+static int sidecar_development_logging_enabled(void) {
+#ifndef PRODUCTION
+	return 1;
+#else
+	return 0;
+#endif
+}
 */
 import "C"
 import (
@@ -1224,7 +1232,7 @@ func (s *ffmpegServer) ControlStream(ctx context.Context, req *proto.ControlRequ
 			if atomic.LoadInt32(&sess.SessionCtx.IsEOF) != 0 {
 				// Trigger an atomic seek to 0 ms.
 				// This sets dec_ctx->seek_requested = 1 in C, breaking the EOF idle loop.
-				C.request_seek_on_dec_ctx(sess.DecCtx, C.int64_t(0))
+			C.request_seek_on_dec_ctx(sess.DecCtx, C.int64_t(0), C.uint64_t(0))
 				atomic.StoreInt32(&sess.SessionCtx.IsEOF, int32(0))
 			}
 			// Unpause the session
@@ -1258,10 +1266,18 @@ func (s *ffmpegServer) ControlStream(ctx context.Context, req *proto.ControlRequ
 	case proto.ControlRequest_SEEK:
 		// Multiply before casting to avoid losing precision.
 		seekMs := int64(req.GetSeekSeconds() * 1000)
+		seekID := req.GetSeekId()
+		seekRequestedAt := time.Now()
+		if C.sidecar_development_logging_enabled() != 0 {
+			log.Printf("[VIDEO SEEK TRACE] sidecar-control-received target=%s seek_id=%d target_ms=%d dec_ctx_available=%t", targetID, seekID, seekMs, sess.DecCtx != nil)
+		}
 		if sess.DecCtx != nil {
 			// Use the flag-based request so the streaming loop performs the seek
 			// cleanly without racing with av_read_frame.
-			C.request_seek_on_dec_ctx(sess.DecCtx, C.int64_t(seekMs))
+			C.request_seek_on_dec_ctx(sess.DecCtx, C.int64_t(seekMs), C.uint64_t(seekID))
+		}
+		if C.sidecar_development_logging_enabled() != 0 {
+			log.Printf("[VIDEO SEEK TRACE] sidecar-control-accepted target=%s seek_id=%d target_ms=%d elapsed_ms=%d", targetID, seekID, seekMs, time.Since(seekRequestedAt).Milliseconds())
 		}
 		log.Printf("[SIDECAR] SEEK to %d ms on target: %s", seekMs, targetID)
 

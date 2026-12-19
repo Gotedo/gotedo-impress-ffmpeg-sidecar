@@ -132,6 +132,7 @@ message ControlRequest {
     }
     Action action = 2;
     float seek_seconds = 3; // Only used if action == SEEK
+    uint64 seek_id = 4; // Player correlation ID for the active seek
 }
 
 message ControlResponse {

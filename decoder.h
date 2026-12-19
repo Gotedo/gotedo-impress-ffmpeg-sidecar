@@ -170,6 +170,8 @@ typedef struct DemuxDecContext
   volatile int paused;              // 1 = user pause; pipeline should stop pushing new data
   volatile int backpressure_paused; // 1 = MSE runway too full; throttle remux
   volatile int64_t seek_target_ms;  // Target time when seek_requested is set
+  volatile uint64_t seek_request_id; // Player correlation ID for seek diagnostics
+  volatile int64_t seek_requested_at_us; // Monotonic request time for sidecar diagnostics
   volatile int seek_requested;      // Set to 1 by Go to request a seek
   volatile int stop_requested;      // Clean exit signal from Go
   volatile int eof_flushed;         // Indicates if EOF is reached and pipeline flushed; 1 = Flushed
@@ -376,7 +378,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token);
 // Control flag setters (called from Go to signal the streaming loop)
 void set_dec_ctx_paused(DemuxDecContext *ctx, int paused);
 void set_dec_ctx_backpressure_paused(DemuxDecContext *ctx, int paused);
-void request_seek_on_dec_ctx(DemuxDecContext *ctx, int64_t seek_ms);
+void request_seek_on_dec_ctx(DemuxDecContext *ctx, int64_t seek_ms, uint64_t seek_id);
 void request_stop_on_dec_ctx(DemuxDecContext *ctx);
 
 // Media probe banner

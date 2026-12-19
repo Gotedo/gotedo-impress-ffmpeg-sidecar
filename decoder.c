@@ -3549,6 +3549,9 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
   int just_seeked = 0;
   int eof_reached = 0;
   int trailer_written = 0; // Prevents duplicate container trailer writes across seeks
+  uint64_t seek_diag_id = 0;
+  int64_t seek_diag_target_ms = -1;
+  int64_t seek_diag_started_us = 0;
 
   // Track previous stream DTS to enforce strict monotonicity for downstream MSE containers
   int64_t last_video_dts = AV_NOPTS_VALUE;
@@ -3574,6 +3577,8 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
     if (__atomic_load_n(&dec_ctx->seek_requested, __ATOMIC_ACQUIRE))
     {
       int64_t target_ms = __atomic_load_n(&dec_ctx->seek_target_ms, __ATOMIC_ACQUIRE);
+      uint64_t seek_id = __atomic_load_n(&dec_ctx->seek_request_id, __ATOMIC_ACQUIRE);
+      int64_t request_started_us = __atomic_load_n(&dec_ctx->seek_requested_at_us, __ATOMIC_ACQUIRE);
       int64_t seek_target = (int64_t)(target_ms * (int64_t)AV_TIME_BASE / 1000);
       int stream_idx = dec_ctx->video_stream_idx >= 0 ? dec_ctx->video_stream_idx : -1;
 
@@ -3582,7 +3587,16 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
         seek_target = av_rescale_q(seek_target, AV_TIME_BASE_Q, dec_ctx->fmt_ctx->streams[stream_idx]->time_base);
       }
 
+      LOG_DEBUG("C-SEEK", "passthrough seek-dequeue id=%llu target_ms=%lld stream=%d stream_tb=%d/%d queued_ms=%lld demux_seek_target=%lld",
+                (unsigned long long)seek_id, (long long)target_ms, stream_idx,
+                stream_idx >= 0 ? dec_ctx->fmt_ctx->streams[stream_idx]->time_base.num : 0,
+                stream_idx >= 0 ? dec_ctx->fmt_ctx->streams[stream_idx]->time_base.den : 0,
+                (long long)((av_gettime_relative() - request_started_us) / 1000), (long long)seek_target);
+
       int seek_ret = av_seek_frame(dec_ctx->fmt_ctx, stream_idx, seek_target, AVSEEK_FLAG_BACKWARD);
+      LOG_DEBUG("C-SEEK", "passthrough av_seek_frame id=%llu target_ms=%lld result=%d elapsed_ms=%lld",
+                (unsigned long long)seek_id, (long long)target_ms, seek_ret,
+                (long long)((av_gettime_relative() - request_started_us) / 1000));
       if (seek_ret >= 0)
       {
         LOG_INFO("C-SEEK", "[PASSTHROUGH] Executing backward seek to ms: %lld", (long long)target_ms);
@@ -3706,6 +3720,9 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
         total_pause_us = 0;
         current_pause_start_us = 0;
         just_seeked = 1;
+        seek_diag_id = seek_id;
+        seek_diag_target_ms = target_ms;
+        seek_diag_started_us = request_started_us;
         wait_for_video_keyframe = (dec_ctx->video_stream_idx >= 0) ? 1 : 0;
         eof_reached = 0;
         trailer_written = 0;
@@ -3755,6 +3772,13 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
       ret = av_read_frame(dec_ctx->fmt_ctx, pkt);
       if (ret == AVERROR_EOF)
       {
+        if (seek_diag_id != 0)
+        {
+          LOG_DEBUG("C-SEEK", "passthrough eof-before-video-packet id=%llu target_ms=%lld elapsed_ms=%lld",
+                    (unsigned long long)seek_diag_id, (long long)seek_diag_target_ms,
+                    (long long)((av_gettime_relative() - seek_diag_started_us) / 1000));
+          seek_diag_id = 0;
+        }
         LOG_INFO("C-READ", "[PASSTHROUGH] EOF reached.");
         eof_reached = 1;
 
@@ -3816,6 +3840,26 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
         av_packet_unref(pkt);
         continue; // Drop audio packets preceding the first post-seek video keyframe
       }
+    }
+
+    if (seek_diag_id != 0 && pkt->stream_index == dec_ctx->video_stream_idx)
+    {
+      AVStream *seek_stream = dec_ctx->fmt_ctx->streams[dec_ctx->video_stream_idx];
+      int64_t packet_pts_ms = pkt->pts == AV_NOPTS_VALUE
+                                  ? -1
+                                  : av_rescale_q(pkt->pts, seek_stream->time_base, AV_TIME_BASE_Q) / 1000;
+      int64_t packet_dts_ms = pkt->dts == AV_NOPTS_VALUE
+                                  ? -1
+                                  : av_rescale_q(pkt->dts, seek_stream->time_base, AV_TIME_BASE_Q) / 1000;
+      LOG_DEBUG("C-SEEK", "passthrough first-video-packet id=%llu target_ms=%lld pts_ms=%lld dts_ms=%lld keyframe=%d delta_ms=%lld elapsed_ms=%lld",
+                (unsigned long long)seek_diag_id, (long long)seek_diag_target_ms,
+                (long long)packet_pts_ms, (long long)packet_dts_ms,
+                (pkt->flags & AV_PKT_FLAG_KEY) != 0,
+                packet_pts_ms < 0 ? -1 : packet_pts_ms - seek_diag_target_ms,
+                (long long)((av_gettime_relative() - seek_diag_started_us) / 1000));
+      seek_diag_id = 0;
+      seek_diag_target_ms = -1;
+      seek_diag_started_us = 0;
     }
 
     // HYBRID AUDIO TRANSCODE PATH
@@ -4496,6 +4540,9 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
   int eof_reached = 0;      // Tracks if we hit the end of the file
   int pipeline_flushed = 0; // Tracks if we drained the trapped encoder frames
   int trailer_written = 0;  // Track if the last fMP4 fragment has been flushed
+  uint64_t seek_diag_id = 0;
+  int64_t seek_diag_target_ms = -1;
+  int64_t seek_diag_started_us = 0;
 
   LOG_INFO("C-MUX", "Entering main streaming pipeline loop");
 
@@ -4514,6 +4561,8 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
     if (__atomic_load_n(&dec_ctx->seek_requested, __ATOMIC_ACQUIRE))
     {
       int64_t target_ms = __atomic_load_n(&dec_ctx->seek_target_ms, __ATOMIC_ACQUIRE);
+      uint64_t seek_id = __atomic_load_n(&dec_ctx->seek_request_id, __ATOMIC_ACQUIRE);
+      int64_t request_started_us = __atomic_load_n(&dec_ctx->seek_requested_at_us, __ATOMIC_ACQUIRE);
       // Perform seek on the format context + flush decoders.
       // Safe because we do it from inside the read-loop thread,
       // avoiding race conditions with av_read_frame.
@@ -4526,7 +4575,16 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
         seek_target = av_rescale_q(seek_target, AV_TIME_BASE_Q, dec_ctx->fmt_ctx->streams[stream_idx]->time_base);
       }
 
+      LOG_DEBUG("C-SEEK", "transcode seek-dequeue id=%llu target_ms=%lld stream=%d stream_tb=%d/%d queued_ms=%lld demux_seek_target=%lld",
+                (unsigned long long)seek_id, (long long)target_ms, stream_idx,
+                stream_idx >= 0 ? dec_ctx->fmt_ctx->streams[stream_idx]->time_base.num : 0,
+                stream_idx >= 0 ? dec_ctx->fmt_ctx->streams[stream_idx]->time_base.den : 0,
+                (long long)((av_gettime_relative() - request_started_us) / 1000), (long long)seek_target);
+
       int seek_ret = av_seek_frame(dec_ctx->fmt_ctx, stream_idx, seek_target, AVSEEK_FLAG_BACKWARD);
+      LOG_DEBUG("C-SEEK", "transcode av_seek_frame id=%llu target_ms=%lld result=%d elapsed_ms=%lld",
+                (unsigned long long)seek_id, (long long)target_ms, seek_ret,
+                (long long)((av_gettime_relative() - request_started_us) / 1000));
       if (seek_ret >= 0)
       {
         LOG_INFO("C-SEEK", "Executing backward seek to ms: %lld", (long long)target_ms);
@@ -4708,6 +4766,9 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
         total_pause_us = 0;
         current_pause_start_us = 0;
         just_seeked = 1;
+        seek_diag_id = seek_id;
+        seek_diag_target_ms = target_ms;
+        seek_diag_started_us = request_started_us;
         eof_reached = 0;      // Reset EOF flag on seek
         pipeline_flushed = 0; // Reset flush flag on seek
         // Reset Go-side EOF state for new timeline
@@ -4749,6 +4810,13 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
       ret = av_read_frame(dec_ctx->fmt_ctx, pkt);
       if (ret == AVERROR_EOF)
       {
+        if (seek_diag_id != 0)
+        {
+          LOG_DEBUG("C-SEEK", "transcode eof-before-video-packet id=%llu target_ms=%lld elapsed_ms=%lld",
+                    (unsigned long long)seek_diag_id, (long long)seek_diag_target_ms,
+                    (long long)((av_gettime_relative() - seek_diag_started_us) / 1000));
+          seek_diag_id = 0;
+        }
         LOG_INFO("C-READ", "EOF reached. Preparing to flush trapped frames.");
         eof_reached = 1;
       }
@@ -4839,6 +4907,26 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
         av_packet_unref(pkt);
         continue; // Drop lead-in audio packets prior to the keyframe
       }
+    }
+
+    if (seek_diag_id != 0 && pkt->stream_index == dec_ctx->video_stream_idx)
+    {
+      AVStream *seek_stream = dec_ctx->fmt_ctx->streams[dec_ctx->video_stream_idx];
+      int64_t packet_pts_ms = pkt->pts == AV_NOPTS_VALUE
+                                  ? -1
+                                  : av_rescale_q(pkt->pts, seek_stream->time_base, AV_TIME_BASE_Q) / 1000;
+      int64_t packet_dts_ms = pkt->dts == AV_NOPTS_VALUE
+                                  ? -1
+                                  : av_rescale_q(pkt->dts, seek_stream->time_base, AV_TIME_BASE_Q) / 1000;
+      LOG_DEBUG("C-SEEK", "transcode first-video-packet id=%llu target_ms=%lld pts_ms=%lld dts_ms=%lld keyframe=%d delta_ms=%lld elapsed_ms=%lld",
+                (unsigned long long)seek_diag_id, (long long)seek_diag_target_ms,
+                (long long)packet_pts_ms, (long long)packet_dts_ms,
+                (pkt->flags & AV_PKT_FLAG_KEY) != 0,
+                packet_pts_ms < 0 ? -1 : packet_pts_ms - seek_diag_target_ms,
+                (long long)((av_gettime_relative() - seek_diag_started_us) / 1000));
+      seek_diag_id = 0;
+      seek_diag_target_ms = -1;
+      seek_diag_started_us = 0;
     }
 
     // VIDEO PATH
@@ -5468,11 +5556,14 @@ void set_dec_ctx_paused(DemuxDecContext *ctx, int paused)
   }
 }
 
-void request_seek_on_dec_ctx(DemuxDecContext *ctx, int64_t seek_ms)
+void request_seek_on_dec_ctx(DemuxDecContext *ctx, int64_t seek_ms, uint64_t seek_id)
 {
   if (ctx)
   {
     __atomic_store_n(&ctx->seek_target_ms, seek_ms, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->seek_request_id, seek_id, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->seek_requested_at_us, av_gettime_relative(), __ATOMIC_RELEASE);
+    LOG_DEBUG("C-SEEK", "request-stored id=%llu target_ms=%lld", (unsigned long long)seek_id, (long long)seek_ms);
     __atomic_store_n(&ctx->seek_requested, 1, __ATOMIC_RELEASE);
   }
 }
