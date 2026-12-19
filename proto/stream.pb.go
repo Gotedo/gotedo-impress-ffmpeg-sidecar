@@ -917,6 +917,7 @@ type ControlRequest struct {
 	TargetId      string                 `protobuf:"bytes,1,opt,name=target_id,json=targetId,proto3" json:"target_id,omitempty"`
 	Action        ControlRequest_Action  `protobuf:"varint,2,opt,name=action,proto3,enum=ffmpeg.ControlRequest_Action" json:"action,omitempty"`
 	SeekSeconds   float32                `protobuf:"fixed32,3,opt,name=seek_seconds,json=seekSeconds,proto3" json:"seek_seconds,omitempty"` // Only used if action == SEEK
+	SeekId        uint64                 `protobuf:"varint,4,opt,name=seek_id,json=seekId,proto3" json:"seek_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -968,6 +969,13 @@ func (x *ControlRequest) GetAction() ControlRequest_Action {
 func (x *ControlRequest) GetSeekSeconds() float32 {
 	if x != nil {
 		return x.SeekSeconds
+	}
+	return 0
+}
+
+func (x *ControlRequest) GetSeekId() uint64 {
+	if x != nil {
+		return x.SeekId
 	}
 	return 0
 }
@@ -2000,11 +2008,11 @@ const file_proto_stream_proto_rawDesc = "" +
 	"\ttarget_id\x18\x01 \x01(\tR\btargetId\x12\x19\n" +
 	"\bdelay_ms\x18\x02 \x01(\x05R\adelayMs\"-\n" +
 	"\x0fLatencyResponse\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\bR\baccepted\"\xeb\x01\n" +
+	"\baccepted\x18\x01 \x01(\bR\baccepted\"\x84\x02\n" +
 	"\x0eControlRequest\x12\x1b\n" +
 	"\ttarget_id\x18\x01 \x01(\tR\btargetId\x125\n" +
 	"\x06action\x18\x02 \x01(\x0e2\x1d.ffmpeg.ControlRequest.ActionR\x06action\x12!\n" +
-	"\fseek_seconds\x18\x03 \x01(\x02R\vseekSeconds\"b\n" +
+	"\fseek_seconds\x18\x03 \x01(\x02R\vseekSeconds\x12\x17\n\aseek_id\x18\x04 \x01(\x04R\x06seekId\"b\n" +
 	"\x06Action\x12\b\n" +
 	"\x04PLAY\x10\x00\x12\t\n" +
 	"\x05PAUSE\x10\x01\x12\b\n" +

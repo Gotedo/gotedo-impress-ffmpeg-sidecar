@@ -1,6 +1,7 @@
 #define MA_NO_VERSIONING
 #define MINIAUDIO_IMPLEMENTATION
 #include "decoder.h"
+#include <limits.h>
 #if defined(__APPLE__)
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -2409,20 +2410,385 @@ void free_demux_dec_context(DemuxDecContext *ctx)
  *
  * @return The number of written bytes, representing success or custom error.
  */
+static uint32_t read_be32(const uint8_t *data)
+{
+  return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+         ((uint32_t)data[2] << 8) | (uint32_t)data[3];
+}
+
+static uint64_t read_be64(const uint8_t *data)
+{
+  return ((uint64_t)read_be32(data) << 32) | read_be32(data + 4);
+}
+
+static void write_be32(uint8_t *data, uint32_t value)
+{
+  data[0] = (uint8_t)(value >> 24);
+  data[1] = (uint8_t)(value >> 16);
+  data[2] = (uint8_t)(value >> 8);
+  data[3] = (uint8_t)value;
+}
+
+static void write_be64(uint8_t *data, uint64_t value)
+{
+  write_be32(data, (uint32_t)(value >> 32));
+  write_be32(data + 4, (uint32_t)value);
+}
+
+/* A rebuilt MOV muxer reports each track's tfdt relative to that muxer's
+ * first packet. MSE still owns the original init segment, so restore the
+ * first post-seek DTS per track without changing packet data or the PR #144
+ * zero timestampOffset contract. */
+static void patch_seek_moof_decode_times(TranscodeContext *ctx, uint8_t *moof, size_t moof_size)
+{
+  if (!ctx || moof_size < 8 || memcmp(moof + 4, "moof", 4) != 0)
+    return;
+
+  size_t moof_header_size = read_be32(moof) == 1 ? 16 : 8;
+  if (moof_header_size > moof_size)
+    return;
+
+  for (size_t child = moof_header_size; child + 8 <= moof_size;)
+  {
+    uint64_t child_size = read_be32(moof + child);
+    size_t child_header_size = 8;
+    if (child_size == 1)
+    {
+      if (child + 16 > moof_size)
+        return;
+      child_size = read_be64(moof + child + 8);
+      child_header_size = 16;
+    }
+    if (child_size < child_header_size || child_size > moof_size - child)
+      return;
+
+    if (memcmp(moof + child + 4, "traf", 4) == 0)
+    {
+      uint32_t track_id = 0;
+      size_t tfdt_offset = 0;
+      uint8_t tfdt_version = 0;
+
+      for (size_t nested = child + child_header_size; nested + 8 <= child + (size_t)child_size;)
+      {
+        uint64_t nested_size = read_be32(moof + nested);
+        size_t nested_header_size = 8;
+        if (nested_size == 1)
+        {
+          if (nested + 16 > child + (size_t)child_size)
+            return;
+          nested_size = read_be64(moof + nested + 8);
+          nested_header_size = 16;
+        }
+        if (nested_size < nested_header_size || nested_size > child + (size_t)child_size - nested)
+          return;
+
+        if (memcmp(moof + nested + 4, "tfhd", 4) == 0 && nested_size >= nested_header_size + 8)
+          track_id = read_be32(moof + nested + nested_header_size + 4);
+        else if (memcmp(moof + nested + 4, "tfdt", 4) == 0 && nested_size >= nested_header_size + 8)
+        {
+          tfdt_offset = nested;
+          tfdt_version = moof[nested + nested_header_size];
+        }
+        nested += (size_t)nested_size;
+      }
+
+      if (track_id > 0 && track_id <= 32 && tfdt_offset > 0)
+      {
+        size_t fullbox = tfdt_offset + (read_be32(moof + tfdt_offset) == 1 ? 16 : 8);
+        if (fullbox + 4 > moof_size)
+          return;
+        uint64_t offset = (uint64_t)ctx->seek_fragment_decode_offsets[track_id - 1];
+        if (ctx->seek_fragment_decode_offsets_valid[track_id - 1] && offset > 0)
+        {
+          if (tfdt_version == 1 && fullbox + 12 <= moof_size)
+            write_be64(moof + fullbox + 4, read_be64(moof + fullbox + 4) + offset);
+          else if (tfdt_version == 0 && fullbox + 8 <= moof_size)
+          {
+            uint64_t adjusted = (uint64_t)read_be32(moof + fullbox + 4) + offset;
+            if (adjusted <= UINT32_MAX)
+              write_be32(moof + fullbox + 4, (uint32_t)adjusted);
+          }
+        }
+      }
+    }
+    child += (size_t)child_size;
+  }
+}
+
+/* Pass through seek continuation boxes in order, buffering only each moof so
+ * tfdt can be updated even when AVIO splits that box across callback writes. */
+static void forward_seek_fragment_bytes(TranscodeContext *ctx, const uint8_t *buf, size_t buf_size)
+{
+  if (!ctx || !ctx->go_callback || !buf)
+    return;
+
+  size_t offset = 0;
+  while (offset < buf_size)
+  {
+    if (ctx->seek_fragment_moof)
+    {
+      uint64_t remaining = ctx->seek_fragment_moof_size - ctx->seek_fragment_moof_bytes;
+      size_t available = buf_size - offset;
+      size_t copied = remaining < available ? (size_t)remaining : available;
+      memcpy(ctx->seek_fragment_moof + ctx->seek_fragment_moof_bytes, buf + offset, copied);
+      ctx->seek_fragment_moof_bytes += copied;
+      offset += copied;
+      if (ctx->seek_fragment_moof_bytes == ctx->seek_fragment_moof_size)
+      {
+        patch_seek_moof_decode_times(ctx, ctx->seek_fragment_moof, (size_t)ctx->seek_fragment_moof_size);
+        ctx->go_callback(ctx->seek_fragment_moof, (int)ctx->seek_fragment_moof_size, ctx->go_user_token);
+        av_freep(&ctx->seek_fragment_moof);
+        ctx->seek_fragment_moof_size = 0;
+        ctx->seek_fragment_moof_bytes = 0;
+      }
+      continue;
+    }
+
+    if (ctx->seek_fragment_box_bytes_remaining > 0)
+    {
+      size_t available = buf_size - offset;
+      size_t forwarded = ctx->seek_fragment_box_bytes_remaining < available
+                             ? (size_t)ctx->seek_fragment_box_bytes_remaining
+                             : available;
+      ctx->go_callback((uint8_t *)(buf + offset), (int)forwarded, ctx->go_user_token);
+      ctx->seek_fragment_box_bytes_remaining -= forwarded;
+      offset += forwarded;
+      continue;
+    }
+
+    size_t header_target = 8;
+    if (ctx->seek_fragment_header_bytes >= 8 && read_be32(ctx->seek_fragment_header) == 1)
+      header_target = 16;
+    size_t available = buf_size - offset;
+    size_t needed = header_target - (size_t)ctx->seek_fragment_header_bytes;
+    size_t copied = needed < available ? needed : available;
+    memcpy(ctx->seek_fragment_header + ctx->seek_fragment_header_bytes, buf + offset, copied);
+    ctx->seek_fragment_header_bytes += (int)copied;
+    offset += copied;
+    if ((size_t)ctx->seek_fragment_header_bytes < header_target)
+      break;
+
+    uint32_t size32 = read_be32(ctx->seek_fragment_header);
+    uint64_t box_size = size32 == 1 ? read_be64(ctx->seek_fragment_header + 8) : size32;
+    size_t box_header_size = size32 == 1 ? 16 : 8;
+    int is_moof = memcmp(ctx->seek_fragment_header + 4, "moof", 4) == 0;
+    if (box_size == 0 || box_size < box_header_size || box_size > 64ULL * 1024ULL * 1024ULL)
+    {
+      LOG_WARN("C-SEEK", "could not safely patch seek fragment timestamps; preserving remaining mux output");
+      ctx->seek_fragment_header_bytes = 0;
+      __atomic_store_n(&ctx->patch_seek_fragment_timestamps, 0, __ATOMIC_RELEASE);
+      ctx->go_callback(ctx->seek_fragment_header, (int)header_target, ctx->go_user_token);
+      if (offset < buf_size)
+        ctx->go_callback((uint8_t *)(buf + offset), (int)(buf_size - offset), ctx->go_user_token);
+      return;
+    }
+
+    if (is_moof)
+    {
+      ctx->seek_fragment_moof = av_malloc((size_t)box_size);
+      if (!ctx->seek_fragment_moof)
+      {
+        LOG_WARN("C-SEEK", "could not allocate seek fragment timestamp patch buffer; preserving mux output");
+        ctx->seek_fragment_header_bytes = 0;
+        __atomic_store_n(&ctx->patch_seek_fragment_timestamps, 0, __ATOMIC_RELEASE);
+        ctx->go_callback(ctx->seek_fragment_header, (int)header_target, ctx->go_user_token);
+        if (offset < buf_size)
+          ctx->go_callback((uint8_t *)(buf + offset), (int)(buf_size - offset), ctx->go_user_token);
+        return;
+      }
+      ctx->seek_fragment_moof_size = box_size;
+      ctx->seek_fragment_moof_bytes = header_target;
+      memcpy(ctx->seek_fragment_moof, ctx->seek_fragment_header, header_target);
+      ctx->seek_fragment_header_bytes = 0;
+      continue;
+    }
+
+    ctx->go_callback(ctx->seek_fragment_header, (int)header_target, ctx->go_user_token);
+    ctx->seek_fragment_header_bytes = 0;
+    ctx->seek_fragment_box_bytes_remaining = box_size - box_header_size;
+  }
+}
+
+static void reset_seek_fragment_patch(TranscodeContext *ctx)
+{
+  if (!ctx)
+    return;
+  if (ctx->seek_fragment_moof)
+    av_freep(&ctx->seek_fragment_moof);
+  ctx->seek_fragment_moof_size = 0;
+  ctx->seek_fragment_moof_bytes = 0;
+  ctx->seek_fragment_header_bytes = 0;
+  ctx->seek_fragment_box_bytes_remaining = 0;
+  memset(ctx->seek_fragment_decode_offsets, 0, sizeof(ctx->seek_fragment_decode_offsets));
+  memset(ctx->seek_fragment_decode_offsets_valid, 0, sizeof(ctx->seek_fragment_decode_offsets_valid));
+  __atomic_store_n(&ctx->patch_seek_fragment_timestamps, 0, __ATOMIC_RELEASE);
+}
+
+static void record_seek_fragment_decode_offset(TranscodeContext *ctx, int stream_index, int64_t dts)
+{
+  if (!ctx || !__atomic_load_n(&ctx->capture_seek_fragment_origins, __ATOMIC_ACQUIRE) ||
+      stream_index < 0 || stream_index >= 32 || dts == AV_NOPTS_VALUE)
+    return;
+  if (ctx->seek_fragment_decode_offsets_valid[stream_index])
+    return;
+  ctx->seek_fragment_decode_offsets[stream_index] = dts > 0 ? dts : 0;
+  ctx->seek_fragment_decode_offsets_valid[stream_index] = 1;
+  LOG_DEBUG("C-SEEK", "captured absolute fMP4 tfdt origin track_id=%d decode_time_ticks=%lld",
+            stream_index + 1, (long long)ctx->seek_fragment_decode_offsets[stream_index]);
+}
+
 static int write_to_memory_cb(void *opaque, const uint8_t *buf, int buf_size)
 {
   TranscodeContext *ctx = (TranscodeContext *)opaque;
   if (!ctx)
     return buf_size;
 
-  if (__atomic_load_n(&ctx->suppress_output, __ATOMIC_ACQUIRE))
+  int suppress_output = __atomic_load_n(&ctx->suppress_output, __ATOMIC_ACQUIRE);
+  if (__atomic_load_n(&ctx->suppress_seek_init_segment, __ATOMIC_ACQUIRE))
+  {
+    size_t offset = 0;
+
+    while (__atomic_load_n(&ctx->suppress_seek_init_segment, __ATOMIC_ACQUIRE) && offset < (size_t)buf_size)
+    {
+      if (ctx->seek_init_box_bytes_remaining > 0)
+      {
+        uint64_t available = (uint64_t)((size_t)buf_size - offset);
+        uint64_t skipped = ctx->seek_init_box_bytes_remaining < available
+                               ? ctx->seek_init_box_bytes_remaining
+                               : available;
+        ctx->seek_init_box_bytes_remaining -= skipped;
+        offset += (size_t)skipped;
+
+        if (ctx->seek_init_box_bytes_remaining > 0)
+          break;
+
+        if (ctx->seek_init_box_kind == 1)
+        {
+          ctx->seek_init_box_index = 1;
+          ctx->seek_init_box_kind = 0;
+        }
+        else if (ctx->seek_init_box_kind == 3)
+          ctx->seek_init_box_kind = 0;
+        else
+        {
+          ctx->seek_init_box_kind = 0;
+          __atomic_store_n(&ctx->suppress_seek_init_segment, 0, __ATOMIC_RELEASE);
+          __atomic_store_n(&ctx->patch_seek_fragment_timestamps, 1, __ATOMIC_RELEASE);
+          LOG_DEBUG("C-SEEK", "suppressed delayed fMP4 initialization segment after seek");
+          break;
+        }
+        continue;
+      }
+
+      size_t header_target = 8;
+      if (ctx->seek_init_box_header_bytes >= 8 &&
+          ctx->seek_init_box_header[0] == 0 && ctx->seek_init_box_header[1] == 0 &&
+          ctx->seek_init_box_header[2] == 0 && ctx->seek_init_box_header[3] == 1)
+        header_target = 16;
+
+      size_t available = (size_t)buf_size - offset;
+      size_t needed = header_target - (size_t)ctx->seek_init_box_header_bytes;
+      size_t copied = needed < available ? needed : available;
+      memcpy(ctx->seek_init_box_header + ctx->seek_init_box_header_bytes, buf + offset, copied);
+      ctx->seek_init_box_header_bytes += (int)copied;
+      offset += copied;
+
+      if ((size_t)ctx->seek_init_box_header_bytes < header_target)
+        break;
+
+      uint32_t size32 = ((uint32_t)ctx->seek_init_box_header[0] << 24) |
+                        ((uint32_t)ctx->seek_init_box_header[1] << 16) |
+                        ((uint32_t)ctx->seek_init_box_header[2] << 8) |
+                        (uint32_t)ctx->seek_init_box_header[3];
+      uint64_t box_size = size32;
+      size_t box_header_size = 8;
+      if (size32 == 1)
+      {
+        box_header_size = 16;
+        if ((size_t)ctx->seek_init_box_header_bytes < box_header_size)
+        {
+          if (offset >= (size_t)buf_size)
+            break;
+          continue;
+        }
+        box_size = 0;
+        for (int i = 8; i < 16; i++)
+          box_size = (box_size << 8) | ctx->seek_init_box_header[i];
+      }
+
+      const uint8_t *box_type = ctx->seek_init_box_header + 4;
+      int is_ftyp = memcmp(box_type, "ftyp", 4) == 0;
+      int is_moov = memcmp(box_type, "moov", 4) == 0;
+      int is_padding = memcmp(box_type, "free", 4) == 0 || memcmp(box_type, "skip", 4) == 0;
+      int valid_order = is_padding || (is_ftyp && ctx->seek_init_box_index == 0) ||
+                        (is_moov && ctx->seek_init_box_index == 1);
+
+      if (box_size < box_header_size || box_size == 0 || box_size > 64ULL * 1024ULL * 1024ULL || !valid_order)
+      {
+        LOG_WARN("C-SEEK", "could not safely classify delayed seek init box; preserving remaining mux output");
+        __atomic_store_n(&ctx->suppress_seek_init_segment, 0, __ATOMIC_RELEASE);
+        if (!suppress_output && ctx->go_callback)
+        {
+          if (ctx->seek_init_box_header_bytes > 0)
+            ctx->go_callback(ctx->seek_init_box_header, ctx->seek_init_box_header_bytes, ctx->go_user_token);
+          if (offset < (size_t)buf_size)
+            ctx->go_callback((uint8_t *)(buf + offset), buf_size - (int)offset, ctx->go_user_token);
+        }
+        ctx->seek_init_box_header_bytes = 0;
+        return buf_size;
+      }
+
+      ctx->seek_init_box_header_bytes = 0;
+      ctx->seek_init_box_bytes_remaining = box_size - box_header_size;
+      ctx->seek_init_box_kind = is_ftyp ? 1 : (is_moov ? 2 : 3);
+      if (ctx->seek_init_box_bytes_remaining == 0)
+      {
+        if (is_moov)
+        {
+          ctx->seek_init_box_kind = 0;
+          __atomic_store_n(&ctx->suppress_seek_init_segment, 0, __ATOMIC_RELEASE);
+          __atomic_store_n(&ctx->patch_seek_fragment_timestamps, 1, __ATOMIC_RELEASE);
+          LOG_DEBUG("C-SEEK", "suppressed delayed fMP4 initialization segment after seek");
+          break;
+        }
+        if (is_ftyp)
+        {
+          ctx->seek_init_box_index = 1;
+          ctx->seek_init_box_kind = 0;
+        }
+        else if (is_padding)
+          ctx->seek_init_box_kind = 0;
+      }
+    }
+
+    if (!suppress_output && !__atomic_load_n(&ctx->suppress_seek_init_segment, __ATOMIC_ACQUIRE) &&
+        offset < (size_t)buf_size && ctx->go_callback)
+    {
+      if (__atomic_load_n(&ctx->patch_seek_fragment_timestamps, __ATOMIC_ACQUIRE))
+        forward_seek_fragment_bytes(ctx, buf + offset, (size_t)buf_size - offset);
+      else
+        ctx->go_callback((uint8_t *)(buf + offset), buf_size - (int)offset, ctx->go_user_token);
+    }
+
     return buf_size;
+  }
+
+  if (suppress_output)
+    return buf_size;
+
+  if (__atomic_load_n(&ctx->patch_seek_fragment_timestamps, __ATOMIC_ACQUIRE))
+  {
+    forward_seek_fragment_bytes(ctx, buf, (size_t)buf_size);
+    return buf_size;
+  }
 
   if (ctx->go_callback)
     ctx->go_callback((uint8_t *)buf, buf_size, ctx->go_user_token);
 
   return buf_size;
 }
+
+#define MSE_FRAGMENT_DURATION_US 1000000LL
 
 /**
  * Allocates and initializes an in-memory output Format Context for either
@@ -2475,6 +2841,8 @@ int init_passthrough_muxer(AVFormatContext **out_fmt_ctx, TranscodeContext *tx_c
     // Configure fMP4 fragment flags required for MSE compatibility and delayed moov writing
     av_opt_set((*out_fmt_ctx)->priv_data, "movflags",
                "empty_moov+delay_moov+default_base_moof+frag_keyframe+separate_moof+negative_cts_offsets+omit_tfhd_offset", 0);
+    // Bound fragment latency even when source keyframes are several seconds apart.
+    av_opt_set_int((*out_fmt_ctx)->priv_data, "frag_duration", MSE_FRAGMENT_DURATION_US, 0);
   }
 
   // FORCE SHIFT NEGATIVE PTS/DTS TO ZERO
@@ -2544,6 +2912,13 @@ int write_fmp4_header(AVFormatContext *out_fmt_ctx)
   ret = av_dict_set(&opts, "movflags", "empty_moov+delay_moov+default_base_moof+frag_keyframe+separate_moof+negative_cts_offsets+omit_tfhd_offset", 0);
   if (ret < 0)
   {
+    return ret;
+  }
+
+  ret = av_dict_set_int(&opts, "frag_duration", MSE_FRAGMENT_DURATION_US, 0);
+  if (ret < 0)
+  {
+    av_dict_free(&opts);
     return ret;
   }
 
@@ -3150,7 +3525,35 @@ int extract_video_screenshot(const char *file_path, int64_t time_ms, uint8_t **o
     result = -7;
     goto cleanup;
   }
-  enc_ctx->width = frame->width;
+  AVRational sample_aspect_ratio = frame->sample_aspect_ratio;
+  if (sample_aspect_ratio.num <= 0 || sample_aspect_ratio.den <= 0)
+  {
+    sample_aspect_ratio = stream->sample_aspect_ratio;
+  }
+  if (sample_aspect_ratio.num <= 0 || sample_aspect_ratio.den <= 0)
+  {
+    sample_aspect_ratio = codec_par->sample_aspect_ratio;
+  }
+  if (sample_aspect_ratio.num <= 0 || sample_aspect_ratio.den <= 0)
+  {
+    sample_aspect_ratio = (AVRational){1, 1};
+  }
+
+  /* JPEG has square pixels, so convert anamorphic source frames to their
+   * display width before encoding. Keep the width even for 4:2:0 JPEG. */
+  int64_t display_width = av_rescale_rnd(frame->width, sample_aspect_ratio.num,
+                                         sample_aspect_ratio.den, AV_ROUND_NEAR_INF);
+  if (display_width > 0 && (display_width & 1))
+  {
+    display_width++;
+  }
+  if (display_width < 2 || display_width > INT_MAX)
+  {
+    result = -7;
+    goto cleanup;
+  }
+
+  enc_ctx->width = (int)display_width;
   enc_ctx->height = frame->height;
   enc_ctx->pix_fmt = AV_PIX_FMT_YUVJ420P;
   enc_ctx->time_base = (AVRational){1, 25};
@@ -3189,7 +3592,7 @@ int extract_video_screenshot(const char *file_path, int64_t time_ms, uint8_t **o
 
     int tone_map_ret = tone_map_hdr_frame(&hdr_graph, &hdr_source, &hdr_sink,
                                           frame, output_frame, stream->time_base,
-                                          frame->width, frame->height,
+                                          enc_ctx->width, enc_ctx->height,
                                           enc_ctx->color_range, enc_ctx->pix_fmt,
                                           0, NULL);
     if (tone_map_ret < 0)
@@ -3202,7 +3605,7 @@ int extract_video_screenshot(const char *file_path, int64_t time_ms, uint8_t **o
   else
   {
     sws_ctx = sws_getContext(frame->width, frame->height, (enum AVPixelFormat)frame->format,
-                             frame->width, frame->height, enc_ctx->pix_fmt,
+                             enc_ctx->width, enc_ctx->height, enc_ctx->pix_fmt,
                              SWS_BILINEAR, NULL, NULL, NULL);
     if (!sws_ctx)
     {
@@ -3222,8 +3625,8 @@ int extract_video_screenshot(const char *file_path, int64_t time_ms, uint8_t **o
                              dst_table, dst_range, 0, 1 << 16, 1 << 16);
 
     output_frame->format = enc_ctx->pix_fmt;
-    output_frame->width = frame->width;
-    output_frame->height = frame->height;
+    output_frame->width = enc_ctx->width;
+    output_frame->height = enc_ctx->height;
     output_frame->pts = frame->pts;
     if (av_frame_get_buffer(output_frame, 32) < 0 ||
         sws_scale(sws_ctx, (const uint8_t *const *)frame->data, frame->linesize,
@@ -3383,9 +3786,14 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
   uint8_t *resample_buf[2] = {NULL, NULL};
   int64_t audio_pts_counter = -1;
 
+  memset(&tx_ctx, 0, sizeof(tx_ctx));
   tx_ctx.go_user_token = go_token;
   tx_ctx.go_callback = goStreamWriteCallback;
   tx_ctx.current_pts = 0.0;
+  tx_ctx.suppress_seek_init_segment = 0;
+  tx_ctx.seek_init_box_index = 0;
+  tx_ctx.seek_init_box_header_bytes = 0;
+  tx_ctx.seek_init_box_bytes_remaining = 0;
   __atomic_store_n(&tx_ctx.suppress_output, 0, __ATOMIC_RELEASE);
 
   // 1. Initialize in-memory passthrough muxer context (fMP4 or WebM)
@@ -3549,6 +3957,12 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
   int just_seeked = 0;
   int eof_reached = 0;
   int trailer_written = 0; // Prevents duplicate container trailer writes across seeks
+  uint64_t seek_diag_id = 0;
+  int64_t seek_diag_target_ms = -1;
+  int64_t seek_diag_started_us = 0;
+  uint64_t seek_output_diag_id = 0;
+  int64_t seek_output_diag_target_ms = -1;
+  int seek_output_diag_remaining = 0;
 
   // Track previous stream DTS to enforce strict monotonicity for downstream MSE containers
   int64_t last_video_dts = AV_NOPTS_VALUE;
@@ -3574,6 +3988,8 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
     if (__atomic_load_n(&dec_ctx->seek_requested, __ATOMIC_ACQUIRE))
     {
       int64_t target_ms = __atomic_load_n(&dec_ctx->seek_target_ms, __ATOMIC_ACQUIRE);
+      uint64_t seek_id = __atomic_load_n(&dec_ctx->seek_request_id, __ATOMIC_ACQUIRE);
+      int64_t request_started_us = __atomic_load_n(&dec_ctx->seek_requested_at_us, __ATOMIC_ACQUIRE);
       int64_t seek_target = (int64_t)(target_ms * (int64_t)AV_TIME_BASE / 1000);
       int stream_idx = dec_ctx->video_stream_idx >= 0 ? dec_ctx->video_stream_idx : -1;
 
@@ -3582,7 +3998,16 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
         seek_target = av_rescale_q(seek_target, AV_TIME_BASE_Q, dec_ctx->fmt_ctx->streams[stream_idx]->time_base);
       }
 
+      LOG_DEBUG("C-SEEK", "passthrough seek-dequeue id=%llu target_ms=%lld stream=%d stream_tb=%d/%d queued_ms=%lld demux_seek_target=%lld",
+                (unsigned long long)seek_id, (long long)target_ms, stream_idx,
+                stream_idx >= 0 ? dec_ctx->fmt_ctx->streams[stream_idx]->time_base.num : 0,
+                stream_idx >= 0 ? dec_ctx->fmt_ctx->streams[stream_idx]->time_base.den : 0,
+                (long long)((av_gettime_relative() - request_started_us) / 1000), (long long)seek_target);
+
       int seek_ret = av_seek_frame(dec_ctx->fmt_ctx, stream_idx, seek_target, AVSEEK_FLAG_BACKWARD);
+      LOG_DEBUG("C-SEEK", "passthrough av_seek_frame id=%llu target_ms=%lld result=%d elapsed_ms=%lld",
+                (unsigned long long)seek_id, (long long)target_ms, seek_ret,
+                (long long)((av_gettime_relative() - request_started_us) / 1000));
       if (seek_ret >= 0)
       {
         LOG_INFO("C-SEEK", "[PASSTHROUGH] Executing backward seek to ms: %lld", (long long)target_ms);
@@ -3652,6 +4077,7 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
           AVStream *out_stream = avformat_new_stream(out_fmt_ctx, NULL);
           if (out_stream)
           {
+            out_stream->id = out_stream->index + 1;
             if (avcodec_parameters_copy(out_stream->codecpar, dec_ctx->fmt_ctx->streams[dec_ctx->video_stream_idx]->codecpar) < 0)
             {
               LOG_ERROR("C-SEEK", "[PASSTHROUGH] Failed to map video parameters to new muxer");
@@ -3667,6 +4093,7 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
           AVStream *out_stream = avformat_new_stream(out_fmt_ctx, NULL);
           if (out_stream)
           {
+            out_stream->id = out_stream->index + 1;
             if (audio_needs_transcode && aac_enc_ctx)
             {
               if (avcodec_parameters_from_context(out_stream->codecpar, aac_enc_ctx) < 0)
@@ -3688,6 +4115,13 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
 
         if (out_fmt_ctx)
         {
+          reset_seek_fragment_patch(&tx_ctx);
+          __atomic_store_n(&tx_ctx.capture_seek_fragment_origins, container_type == CONTAINER_FMP4, __ATOMIC_RELEASE);
+          tx_ctx.seek_init_box_index = 0;
+          tx_ctx.seek_init_box_kind = 0;
+          tx_ctx.seek_init_box_header_bytes = 0;
+          tx_ctx.seek_init_box_bytes_remaining = 0;
+          __atomic_store_n(&tx_ctx.suppress_seek_init_segment, container_type == CONTAINER_FMP4, __ATOMIC_RELEASE);
           __atomic_store_n(&tx_ctx.suppress_output, 1, __ATOMIC_RELEASE);
 
           int hdr_ret = (container_type == CONTAINER_FMP4) ? write_fmp4_header(out_fmt_ctx) : avformat_write_header(out_fmt_ctx, NULL);
@@ -3706,6 +4140,12 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
         total_pause_us = 0;
         current_pause_start_us = 0;
         just_seeked = 1;
+        seek_diag_id = seek_id;
+        seek_diag_target_ms = target_ms;
+        seek_diag_started_us = request_started_us;
+        seek_output_diag_id = seek_id;
+        seek_output_diag_target_ms = target_ms;
+        seek_output_diag_remaining = 8;
         wait_for_video_keyframe = (dec_ctx->video_stream_idx >= 0) ? 1 : 0;
         eof_reached = 0;
         trailer_written = 0;
@@ -3755,6 +4195,13 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
       ret = av_read_frame(dec_ctx->fmt_ctx, pkt);
       if (ret == AVERROR_EOF)
       {
+        if (seek_diag_id != 0)
+        {
+          LOG_DEBUG("C-SEEK", "passthrough eof-before-video-packet id=%llu target_ms=%lld elapsed_ms=%lld",
+                    (unsigned long long)seek_diag_id, (long long)seek_diag_target_ms,
+                    (long long)((av_gettime_relative() - seek_diag_started_us) / 1000));
+          seek_diag_id = 0;
+        }
         LOG_INFO("C-READ", "[PASSTHROUGH] EOF reached.");
         eof_reached = 1;
 
@@ -3765,6 +4212,7 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
           {
             av_packet_rescale_ts(enc_audio_pkt, aac_enc_ctx->time_base, out_fmt_ctx->streams[out_audio_idx]->time_base);
             enc_audio_pkt->stream_index = out_audio_idx;
+            record_seek_fragment_decode_offset(&tx_ctx, enc_audio_pkt->stream_index, enc_audio_pkt->dts);
             if (av_interleaved_write_frame(out_fmt_ctx, enc_audio_pkt) < 0)
             {
               LOG_WARN("C-MUX", "[HYBRID MUX] Failed to write flushed audio packet");
@@ -3816,6 +4264,26 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
         av_packet_unref(pkt);
         continue; // Drop audio packets preceding the first post-seek video keyframe
       }
+    }
+
+    if (seek_diag_id != 0 && pkt->stream_index == dec_ctx->video_stream_idx)
+    {
+      AVStream *seek_stream = dec_ctx->fmt_ctx->streams[dec_ctx->video_stream_idx];
+      int64_t packet_pts_ms = pkt->pts == AV_NOPTS_VALUE
+                                  ? -1
+                                  : av_rescale_q(pkt->pts, seek_stream->time_base, AV_TIME_BASE_Q) / 1000;
+      int64_t packet_dts_ms = pkt->dts == AV_NOPTS_VALUE
+                                  ? -1
+                                  : av_rescale_q(pkt->dts, seek_stream->time_base, AV_TIME_BASE_Q) / 1000;
+      LOG_DEBUG("C-SEEK", "passthrough first-video-packet id=%llu target_ms=%lld pts_ms=%lld dts_ms=%lld keyframe=%d delta_ms=%lld elapsed_ms=%lld",
+                (unsigned long long)seek_diag_id, (long long)seek_diag_target_ms,
+                (long long)packet_pts_ms, (long long)packet_dts_ms,
+                (pkt->flags & AV_PKT_FLAG_KEY) != 0,
+                packet_pts_ms < 0 ? -1 : packet_pts_ms - seek_diag_target_ms,
+                (long long)((av_gettime_relative() - seek_diag_started_us) / 1000));
+      seek_diag_id = 0;
+      seek_diag_target_ms = -1;
+      seek_diag_started_us = 0;
     }
 
     // HYBRID AUDIO TRANSCODE PATH
@@ -3905,6 +4373,7 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
                 av_packet_rescale_ts(enc_audio_pkt, aac_enc_ctx->time_base,
                                      out_fmt_ctx->streams[out_audio_idx]->time_base);
                 enc_audio_pkt->stream_index = out_audio_idx;
+                record_seek_fragment_decode_offset(&tx_ctx, enc_audio_pkt->stream_index, enc_audio_pkt->dts);
 
                 if (av_interleaved_write_frame(out_fmt_ctx, enc_audio_pkt) < 0)
                 {
@@ -3939,6 +4408,7 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
             {
               av_packet_rescale_ts(enc_audio_pkt, aac_enc_ctx->time_base, out_fmt_ctx->streams[out_audio_idx]->time_base);
               enc_audio_pkt->stream_index = out_audio_idx;
+              record_seek_fragment_decode_offset(&tx_ctx, enc_audio_pkt->stream_index, enc_audio_pkt->dts);
               av_interleaved_write_frame(out_fmt_ctx, enc_audio_pkt);
               av_packet_unref(enc_audio_pkt);
             }
@@ -4010,6 +4480,9 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
 
       if (!interrupted)
       {
+        int64_t diagnostic_input_pts = pkt->pts;
+        int64_t diagnostic_input_dts = pkt->dts;
+
         // Establish initial DTS baseline on first video frame after start/seek
         if (pkt->stream_index == dec_ctx->video_stream_idx && first_video_dts == AV_NOPTS_VALUE)
         {
@@ -4072,8 +4545,31 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
           pkt->pts = pkt->dts;
         }
 
+        if (seek_output_diag_id != 0 && target_out_idx == out_video_idx && seek_output_diag_remaining > 0)
+        {
+          int64_t output_pts_ms = pkt->pts == AV_NOPTS_VALUE
+                                      ? -1
+                                      : av_rescale_q(pkt->pts, out_stream->time_base, AV_TIME_BASE_Q) / 1000;
+          int64_t output_dts_ms = pkt->dts == AV_NOPTS_VALUE
+                                      ? -1
+                                      : av_rescale_q(pkt->dts, out_stream->time_base, AV_TIME_BASE_Q) / 1000;
+          LOG_DEBUG("C-SEEK", "passthrough mux-video-packet id=%llu target_ms=%lld input_pts=%lld input_dts=%lld input_tb=%d/%d output_pts_ms=%lld output_dts_ms=%lld output_tb=%d/%d keyframe=%d remaining=%d",
+                    (unsigned long long)seek_output_diag_id, (long long)seek_output_diag_target_ms,
+                    (long long)diagnostic_input_pts, (long long)diagnostic_input_dts,
+                    in_stream->time_base.num, in_stream->time_base.den,
+                    (long long)output_pts_ms, (long long)output_dts_ms,
+                    out_stream->time_base.num, out_stream->time_base.den,
+                    (pkt->flags & AV_PKT_FLAG_KEY) != 0, seek_output_diag_remaining - 1);
+          if (--seek_output_diag_remaining == 0)
+          {
+            seek_output_diag_id = 0;
+            seek_output_diag_target_ms = -1;
+          }
+        }
+
         *last_dts_ptr = pkt->dts;
 
+        record_seek_fragment_decode_offset(&tx_ctx, pkt->stream_index, pkt->dts);
         if (av_interleaved_write_frame(out_fmt_ctx, pkt) < 0)
         {
           LOG_ERROR("C-MUX", "[PASSTHROUGH] Failed to write packet to output. Halting.");
@@ -4108,7 +4604,10 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
     avcodec_free_context(&dec_ctx->audio_dec_ctx);
   }
   if (out_fmt_ctx)
+  {
+    reset_seek_fragment_patch(&tx_ctx);
     free_fmp4_muxer(out_fmt_ctx);
+  }
 
   return ret;
 }
@@ -4170,9 +4669,14 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
   uint8_t *resample_buf[2] = {NULL, NULL};
   int64_t audio_pts_counter = -1; // Allows clean reset after seek
 
+  memset(&tx_ctx, 0, sizeof(tx_ctx));
   tx_ctx.go_user_token = go_token;
   tx_ctx.go_callback = goStreamWriteCallback;
   tx_ctx.current_pts = 0.0;
+  tx_ctx.suppress_seek_init_segment = 0;
+  tx_ctx.seek_init_box_index = 0;
+  tx_ctx.seek_init_box_header_bytes = 0;
+  tx_ctx.seek_init_box_bytes_remaining = 0;
   __atomic_store_n(&tx_ctx.suppress_output, 0, __ATOMIC_RELEASE);
 
   // Track one-time log banners per streaming session instance
@@ -4496,6 +5000,9 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
   int eof_reached = 0;      // Tracks if we hit the end of the file
   int pipeline_flushed = 0; // Tracks if we drained the trapped encoder frames
   int trailer_written = 0;  // Track if the last fMP4 fragment has been flushed
+  uint64_t seek_diag_id = 0;
+  int64_t seek_diag_target_ms = -1;
+  int64_t seek_diag_started_us = 0;
 
   LOG_INFO("C-MUX", "Entering main streaming pipeline loop");
 
@@ -4514,6 +5021,8 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
     if (__atomic_load_n(&dec_ctx->seek_requested, __ATOMIC_ACQUIRE))
     {
       int64_t target_ms = __atomic_load_n(&dec_ctx->seek_target_ms, __ATOMIC_ACQUIRE);
+      uint64_t seek_id = __atomic_load_n(&dec_ctx->seek_request_id, __ATOMIC_ACQUIRE);
+      int64_t request_started_us = __atomic_load_n(&dec_ctx->seek_requested_at_us, __ATOMIC_ACQUIRE);
       // Perform seek on the format context + flush decoders.
       // Safe because we do it from inside the read-loop thread,
       // avoiding race conditions with av_read_frame.
@@ -4526,7 +5035,16 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
         seek_target = av_rescale_q(seek_target, AV_TIME_BASE_Q, dec_ctx->fmt_ctx->streams[stream_idx]->time_base);
       }
 
+      LOG_DEBUG("C-SEEK", "transcode seek-dequeue id=%llu target_ms=%lld stream=%d stream_tb=%d/%d queued_ms=%lld demux_seek_target=%lld",
+                (unsigned long long)seek_id, (long long)target_ms, stream_idx,
+                stream_idx >= 0 ? dec_ctx->fmt_ctx->streams[stream_idx]->time_base.num : 0,
+                stream_idx >= 0 ? dec_ctx->fmt_ctx->streams[stream_idx]->time_base.den : 0,
+                (long long)((av_gettime_relative() - request_started_us) / 1000), (long long)seek_target);
+
       int seek_ret = av_seek_frame(dec_ctx->fmt_ctx, stream_idx, seek_target, AVSEEK_FLAG_BACKWARD);
+      LOG_DEBUG("C-SEEK", "transcode av_seek_frame id=%llu target_ms=%lld result=%d elapsed_ms=%lld",
+                (unsigned long long)seek_id, (long long)target_ms, seek_ret,
+                (long long)((av_gettime_relative() - request_started_us) / 1000));
       if (seek_ret >= 0)
       {
         LOG_INFO("C-SEEK", "Executing backward seek to ms: %lld", (long long)target_ms);
@@ -4640,6 +5158,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
           AVStream *out_stream = avformat_new_stream(out_fmt_ctx, NULL);
           if (out_stream)
           {
+            out_stream->id = out_stream->index + 1;
             if (!need_video_reencode)
             {
               if (avcodec_parameters_copy(out_stream->codecpar, dec_ctx->fmt_ctx->streams[dec_ctx->video_stream_idx]->codecpar) < 0)
@@ -4665,6 +5184,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
           AVStream *out_stream = avformat_new_stream(out_fmt_ctx, NULL);
           if (out_stream)
           {
+            out_stream->id = out_stream->index + 1;
             if (!audio_needs_transcode)
             {
               // Re-map passthrough audio stream parameters directly
@@ -4690,6 +5210,13 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
         // receive a second init segment.
         if (out_fmt_ctx)
         {
+          reset_seek_fragment_patch(&tx_ctx);
+          __atomic_store_n(&tx_ctx.capture_seek_fragment_origins, 1, __ATOMIC_RELEASE);
+          tx_ctx.seek_init_box_index = 0;
+          tx_ctx.seek_init_box_kind = 0;
+          tx_ctx.seek_init_box_header_bytes = 0;
+          tx_ctx.seek_init_box_bytes_remaining = 0;
+          __atomic_store_n(&tx_ctx.suppress_seek_init_segment, 1, __ATOMIC_RELEASE);
           __atomic_store_n(&tx_ctx.suppress_output, 1, __ATOMIC_RELEASE);
 
           if (write_fmp4_header(out_fmt_ctx) < 0)
@@ -4708,6 +5235,9 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
         total_pause_us = 0;
         current_pause_start_us = 0;
         just_seeked = 1;
+        seek_diag_id = seek_id;
+        seek_diag_target_ms = target_ms;
+        seek_diag_started_us = request_started_us;
         eof_reached = 0;      // Reset EOF flag on seek
         pipeline_flushed = 0; // Reset flush flag on seek
         // Reset Go-side EOF state for new timeline
@@ -4749,6 +5279,13 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
       ret = av_read_frame(dec_ctx->fmt_ctx, pkt);
       if (ret == AVERROR_EOF)
       {
+        if (seek_diag_id != 0)
+        {
+          LOG_DEBUG("C-SEEK", "transcode eof-before-video-packet id=%llu target_ms=%lld elapsed_ms=%lld",
+                    (unsigned long long)seek_diag_id, (long long)seek_diag_target_ms,
+                    (long long)((av_gettime_relative() - seek_diag_started_us) / 1000));
+          seek_diag_id = 0;
+        }
         LOG_INFO("C-READ", "EOF reached. Preparing to flush trapped frames.");
         eof_reached = 1;
       }
@@ -4769,6 +5306,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
         {
           av_packet_rescale_ts(enc_video_pkt, h264_enc_ctx->time_base, out_fmt_ctx->streams[out_video_idx]->time_base);
           enc_video_pkt->stream_index = out_video_idx;
+          record_seek_fragment_decode_offset(&tx_ctx, enc_video_pkt->stream_index, enc_video_pkt->dts);
           if (av_interleaved_write_frame(out_fmt_ctx, enc_video_pkt) < 0)
           {
             LOG_WARN("C-MUX", "Failed to write flushed video packet");
@@ -4785,6 +5323,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
         {
           av_packet_rescale_ts(enc_pkt, aac_enc_ctx->time_base, out_fmt_ctx->streams[out_audio_idx]->time_base);
           enc_pkt->stream_index = out_audio_idx;
+          record_seek_fragment_decode_offset(&tx_ctx, enc_pkt->stream_index, enc_pkt->dts);
           if (av_interleaved_write_frame(out_fmt_ctx, enc_pkt) < 0)
           {
             LOG_WARN("C-MUX", "Failed to write flushed audio packet");
@@ -4841,6 +5380,26 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
       }
     }
 
+    if (seek_diag_id != 0 && pkt->stream_index == dec_ctx->video_stream_idx)
+    {
+      AVStream *seek_stream = dec_ctx->fmt_ctx->streams[dec_ctx->video_stream_idx];
+      int64_t packet_pts_ms = pkt->pts == AV_NOPTS_VALUE
+                                  ? -1
+                                  : av_rescale_q(pkt->pts, seek_stream->time_base, AV_TIME_BASE_Q) / 1000;
+      int64_t packet_dts_ms = pkt->dts == AV_NOPTS_VALUE
+                                  ? -1
+                                  : av_rescale_q(pkt->dts, seek_stream->time_base, AV_TIME_BASE_Q) / 1000;
+      LOG_DEBUG("C-SEEK", "transcode first-video-packet id=%llu target_ms=%lld pts_ms=%lld dts_ms=%lld keyframe=%d delta_ms=%lld elapsed_ms=%lld",
+                (unsigned long long)seek_diag_id, (long long)seek_diag_target_ms,
+                (long long)packet_pts_ms, (long long)packet_dts_ms,
+                (pkt->flags & AV_PKT_FLAG_KEY) != 0,
+                packet_pts_ms < 0 ? -1 : packet_pts_ms - seek_diag_target_ms,
+                (long long)((av_gettime_relative() - seek_diag_started_us) / 1000));
+      seek_diag_id = 0;
+      seek_diag_target_ms = -1;
+      seek_diag_started_us = 0;
+    }
+
     // VIDEO PATH
     if (pkt->stream_index == dec_ctx->video_stream_idx && out_video_idx >= 0)
     {
@@ -4863,6 +5422,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
               {
                 av_packet_rescale_ts(enc_pkt, aac_enc_ctx->time_base, out_fmt_ctx->streams[out_audio_idx]->time_base);
                 enc_pkt->stream_index = out_audio_idx;
+                record_seek_fragment_decode_offset(&tx_ctx, enc_pkt->stream_index, enc_pkt->dts);
                 av_interleaved_write_frame(out_fmt_ctx, enc_pkt);
                 av_packet_unref(enc_pkt);
               }
@@ -4938,6 +5498,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
           pkt->stream_index = out_video_idx;
 
           // Catch fatal container formatting errors instead of feeding garbage to the browser.
+          record_seek_fragment_decode_offset(&tx_ctx, pkt->stream_index, pkt->dts);
           if (av_interleaved_write_frame(out_fmt_ctx, pkt) < 0)
           {
             LOG_ERROR("C-MUX", "Failed to write interleaved video packet (passthrough). Halting.");
@@ -5254,6 +5815,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
                                      h264_enc_ctx->time_base,
                                      out_fmt_ctx->streams[out_video_idx]->time_base);
                 enc_video_pkt->stream_index = out_video_idx;
+                record_seek_fragment_decode_offset(&tx_ctx, enc_video_pkt->stream_index, enc_video_pkt->dts);
 
                 if (av_interleaved_write_frame(out_fmt_ctx, enc_video_pkt) < 0)
                 {
@@ -5294,6 +5856,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
         av_packet_rescale_ts(pkt, in_stream->time_base, out_stream->time_base);
         pkt->stream_index = out_audio_idx;
 
+        record_seek_fragment_decode_offset(&tx_ctx, pkt->stream_index, pkt->dts);
         if (av_interleaved_write_frame(out_fmt_ctx, pkt) < 0)
         {
           LOG_ERROR("C-MUX", "Failed to write interleaved audio packet (passthrough). Halting.");
@@ -5398,6 +5961,7 @@ int run_streaming_mux_and_play(DemuxDecContext *dec_ctx, uintptr_t go_token)
                   av_packet_rescale_ts(enc_pkt, aac_enc_ctx->time_base,
                                        out_fmt_ctx->streams[out_audio_idx]->time_base);
                   enc_pkt->stream_index = out_audio_idx;
+                  record_seek_fragment_decode_offset(&tx_ctx, enc_pkt->stream_index, enc_pkt->dts);
 
                   if (av_interleaved_write_frame(out_fmt_ctx, enc_pkt) < 0)
                   {
@@ -5453,7 +6017,10 @@ cleanup:
   if (aac_enc_ctx)
     avcodec_free_context(&aac_enc_ctx);
   if (out_fmt_ctx)
+  {
+    reset_seek_fragment_patch(&tx_ctx);
     free_fmp4_muxer(out_fmt_ctx);
+  }
 
   return ret;
 }
@@ -5468,11 +6035,14 @@ void set_dec_ctx_paused(DemuxDecContext *ctx, int paused)
   }
 }
 
-void request_seek_on_dec_ctx(DemuxDecContext *ctx, int64_t seek_ms)
+void request_seek_on_dec_ctx(DemuxDecContext *ctx, int64_t seek_ms, uint64_t seek_id)
 {
   if (ctx)
   {
     __atomic_store_n(&ctx->seek_target_ms, seek_ms, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->seek_request_id, seek_id, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->seek_requested_at_us, av_gettime_relative(), __ATOMIC_RELEASE);
+    LOG_DEBUG("C-SEEK", "request-stored id=%llu target_ms=%lld", (unsigned long long)seek_id, (long long)seek_ms);
     __atomic_store_n(&ctx->seek_requested, 1, __ATOMIC_RELEASE);
   }
 }
