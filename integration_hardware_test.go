@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image/jpeg"
 	"io"
@@ -321,6 +322,192 @@ func TestIntegration_FullPipelineStreamingAndRealTimeLatencyControl(t *testing.T
 	case <-time.After(2 * time.Second):
 		t.Fatal("Deadlock Error: Hardware threads failed to release resources within 2 seconds of context cancellation.")
 	}
+}
+
+// TestIntegration_PassthroughSeekPreservesMSETimeline protects the initialized
+// browser MSE timeline when a passthrough muxer is recreated for seek. It checks
+// both absolute per-track decode origins and one init segment across the stream.
+func TestIntegration_PassthroughSeekPreservesMSETimeline(t *testing.T) {
+	client, _, cleanup := setupRealHardwareTestServer(t)
+	defer cleanup()
+
+	mediaPath, deleteMedia := generateRealTestMedia(t)
+	defer deleteMedia()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	targetID := "passthrough-seek-init-segment-test"
+	stream, err := client.StartStream(ctx, &proto.StreamRequest{
+		TargetId:         targetID,
+		FilePath:         mediaPath,
+		StreamMode:       proto.StreamMode_passthrough,
+		Container:        proto.PassthroughContainerFormat_CONTAINER_FMP4,
+		ProcessingPolicy: proto.ProcessingPolicy_PROCESSING_ALLOW_CPU,
+	})
+	if err != nil {
+		t.Fatalf("start passthrough stream: %v", err)
+	}
+	defer func() {
+		_, _ = client.ControlStream(context.Background(), &proto.ControlRequest{
+			TargetId: targetID,
+			Action:   proto.ControlRequest_STOP,
+		})
+	}()
+
+	var streamBytes []byte
+	var postSeekBytes []byte
+	var initialSegment []byte
+	for !bytes.Contains(initialSegment, []byte("ftyp")) || !bytes.Contains(initialSegment, []byte("moov")) {
+		message, recvErr := stream.Recv()
+		if recvErr != nil {
+			t.Fatalf("receive initial fMP4 initialization segment: %v", recvErr)
+		}
+		chunk := message.GetFmp4Chunk()
+		initialSegment = append(initialSegment, chunk...)
+		streamBytes = append(streamBytes, chunk...)
+	}
+
+	// The fixture has a keyframe at 5.333s. Seeking immediately to 8s makes
+	// the rebuilt muxer's first tfdt origin nonzero and therefore observable.
+	const seekTarget = 8.0
+	seekResult, err := client.ControlStream(ctx, &proto.ControlRequest{
+		TargetId:    targetID,
+		Action:      proto.ControlRequest_SEEK,
+		SeekSeconds: seekTarget,
+		SeekId:      1,
+	})
+	if err != nil || !seekResult.GetSuccess() {
+		t.Fatalf("request passthrough seek: response=%v error=%v", seekResult, err)
+	}
+
+	for {
+		message, recvErr := stream.Recv()
+		if recvErr != nil {
+			t.Fatalf("receive post-seek fMP4 fragment: %v", recvErr)
+		}
+		streamBytes = append(streamBytes, message.GetFmp4Chunk()...)
+		if message.GetPts() >= 5.3 {
+			postSeekBytes = append(postSeekBytes, message.GetFmp4Chunk()...)
+		}
+		if message.GetIsEof() {
+			break
+		}
+	}
+
+	ftypCount := countFMP4TopLevelBoxes(streamBytes, "ftyp")
+	moovCount := countFMP4TopLevelBoxes(streamBytes, "moov")
+	if ftypCount != 1 || moovCount != 1 {
+		t.Fatalf("stream contained %d ftyp and %d moov initialization boxes; want exactly one of each across the seek", ftypCount, moovCount)
+	}
+	if decodeTimes := fMP4FragmentDecodeTimes(postSeekBytes); len(decodeTimes) == 0 {
+		t.Fatal("stream contained no post-seek fragmented MP4 decode timestamps")
+	} else {
+		videoOriginPreserved := false
+		audioOriginPreserved := false
+		for _, decodeTime := range decodeTimes {
+			if decodeTime.TrackID == 1 && decodeTime.DecodeTime >= 470000 && decodeTime.DecodeTime <= 485000 {
+				videoOriginPreserved = true
+			}
+			if decodeTime.TrackID == 2 && decodeTime.DecodeTime >= 230000 && decodeTime.DecodeTime <= 245000 {
+				audioOriginPreserved = true
+			}
+		}
+		if !videoOriginPreserved || !audioOriginPreserved {
+			t.Fatalf("seek fragments did not preserve both absolute track decode origins (video=%t audio=%t): tfdt values=%v", videoOriginPreserved, audioOriginPreserved, decodeTimes)
+		}
+	}
+}
+
+func countFMP4TopLevelBoxes(data []byte, wantedType string) int {
+	count := 0
+	for offset := 0; len(data)-offset >= 8; {
+		boxSize := int(data[offset])<<24 | int(data[offset+1])<<16 | int(data[offset+2])<<8 | int(data[offset+3])
+		boxType := string(data[offset+4 : offset+8])
+		if boxSize == 0 {
+			boxSize = len(data) - offset
+		}
+		if boxSize < 8 || boxSize > len(data)-offset {
+			break
+		}
+		if boxType == wantedType {
+			count++
+		}
+		offset += boxSize
+	}
+	return count
+}
+
+type fMP4TrackDecodeTime struct {
+	TrackID    uint32
+	DecodeTime uint64
+}
+
+func fMP4FragmentDecodeTimes(data []byte) []fMP4TrackDecodeTime {
+	var times []fMP4TrackDecodeTime
+	for offset := 0; len(data)-offset >= 8; {
+		boxSize := uint64(binary.BigEndian.Uint32(data[offset : offset+4]))
+		headerSize := 8
+		if boxSize == 1 {
+			if len(data)-offset < 16 {
+				break
+			}
+			boxSize = binary.BigEndian.Uint64(data[offset+8 : offset+16])
+			headerSize = 16
+		} else if boxSize == 0 {
+			boxSize = uint64(len(data) - offset)
+		}
+		if boxSize < uint64(headerSize) || boxSize > uint64(len(data)-offset) {
+			break
+		}
+		boxEnd := offset + int(boxSize)
+		if string(data[offset+4:offset+8]) == "moof" {
+			for child := offset + headerSize; child+8 <= boxEnd; {
+				childSize := uint64(binary.BigEndian.Uint32(data[child : child+4]))
+				childHeader := 8
+				if childSize == 1 {
+					if child+16 > boxEnd {
+						break
+					}
+					childSize = binary.BigEndian.Uint64(data[child+8 : child+16])
+					childHeader = 16
+				}
+				if childSize < uint64(childHeader) || childSize > uint64(boxEnd-child) {
+					break
+				}
+				if string(data[child+4:child+8]) == "traf" {
+					var trackID uint32
+					for nested := child + childHeader; nested+8 <= child+int(childSize); {
+						nestedSize := uint64(binary.BigEndian.Uint32(data[nested : nested+4]))
+						nestedHeader := 8
+						if nestedSize == 1 {
+							if nested+16 > child+int(childSize) {
+								break
+							}
+							nestedSize = binary.BigEndian.Uint64(data[nested+8 : nested+16])
+							nestedHeader = 16
+						}
+						if nestedSize < uint64(nestedHeader) || nestedSize > uint64(child+int(childSize)-nested) {
+							break
+						}
+						if string(data[nested+4:nested+8]) == "tfhd" && nested+int(nestedSize) >= nested+nestedHeader+8 {
+							trackID = binary.BigEndian.Uint32(data[nested+nestedHeader+4 : nested+nestedHeader+8])
+						} else if string(data[nested+4:nested+8]) == "tfdt" {
+							version := data[nested+nestedHeader]
+							if version == 1 && nested+int(nestedSize) >= nested+nestedHeader+12 {
+								times = append(times, fMP4TrackDecodeTime{TrackID: trackID, DecodeTime: binary.BigEndian.Uint64(data[nested+nestedHeader+4 : nested+nestedHeader+12])})
+							} else if version == 0 && nested+int(nestedSize) >= nested+nestedHeader+8 {
+								times = append(times, fMP4TrackDecodeTime{TrackID: trackID, DecodeTime: uint64(binary.BigEndian.Uint32(data[nested+nestedHeader+4 : nested+nestedHeader+8]))})
+							}
+						}
+						nested += int(nestedSize)
+					}
+				}
+				child += int(childSize)
+			}
+		}
+		offset = boxEnd
+	}
+	return times
 }
 
 // -------------------------------------------------------------------------
