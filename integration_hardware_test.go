@@ -10,7 +10,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -896,20 +895,12 @@ func TestIntegration_VideoScreenshotExtractionAndDiskWrite(t *testing.T) {
 // Poster JPEGs must account for non-square source pixels because JPEG does
 // not preserve the MP4 sample aspect ratio metadata.
 func TestIntegration_AnamorphicScreenshotUsesDisplayAspectRatio(t *testing.T) {
-	ffmpegPath, err := exec.LookPath("ffmpeg")
+	mediaPath, err := filepath.Abs("testdata/anamorphic_720x480_sar_32_27.mp4")
 	if err != nil {
-		t.Skip("ffmpeg CLI is unavailable for the anamorphic screenshot fixture")
+		t.Fatalf("could not resolve anamorphic fixture path: %v", err)
 	}
-
-	mediaPath := filepath.Join(t.TempDir(), "anamorphic.mp4")
-	command := exec.Command(ffmpegPath,
-		"-hide_banner", "-loglevel", "error",
-		"-f", "lavfi", "-i", "testsrc2=size=720x480:rate=10",
-		"-vf", "setsar=32/27", "-t", "4", "-an",
-		"-c:v", "libx264", "-g", "10", "-bf", "0", "-pix_fmt", "yuv420p", "-y", mediaPath,
-	)
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Skipf("could not create anamorphic screenshot fixture with ffmpeg: %v (%s)", err, strings.TrimSpace(string(output)))
+	if _, err := os.Stat(mediaPath); err != nil {
+		t.Fatalf("anamorphic fixture is unavailable: %v", err)
 	}
 
 	client, _, cleanup := setupRealHardwareTestServer(t)
