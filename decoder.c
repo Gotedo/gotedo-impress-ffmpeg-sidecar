@@ -3552,6 +3552,9 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
   uint64_t seek_diag_id = 0;
   int64_t seek_diag_target_ms = -1;
   int64_t seek_diag_started_us = 0;
+  uint64_t seek_output_diag_id = 0;
+  int64_t seek_output_diag_target_ms = -1;
+  int seek_output_diag_remaining = 0;
 
   // Track previous stream DTS to enforce strict monotonicity for downstream MSE containers
   int64_t last_video_dts = AV_NOPTS_VALUE;
@@ -3723,6 +3726,9 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
         seek_diag_id = seek_id;
         seek_diag_target_ms = target_ms;
         seek_diag_started_us = request_started_us;
+        seek_output_diag_id = seek_id;
+        seek_output_diag_target_ms = target_ms;
+        seek_output_diag_remaining = 8;
         wait_for_video_keyframe = (dec_ctx->video_stream_idx >= 0) ? 1 : 0;
         eof_reached = 0;
         trailer_written = 0;
@@ -4054,6 +4060,9 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
 
       if (!interrupted)
       {
+        int64_t diagnostic_input_pts = pkt->pts;
+        int64_t diagnostic_input_dts = pkt->dts;
+
         // Establish initial DTS baseline on first video frame after start/seek
         if (pkt->stream_index == dec_ctx->video_stream_idx && first_video_dts == AV_NOPTS_VALUE)
         {
@@ -4114,6 +4123,28 @@ int run_passthrough_mux_loop(DemuxDecContext *dec_ctx, uintptr_t go_token, Passt
         if (pkt->pts != AV_NOPTS_VALUE && pkt->pts < pkt->dts)
         {
           pkt->pts = pkt->dts;
+        }
+
+        if (seek_output_diag_id != 0 && target_out_idx == out_video_idx && seek_output_diag_remaining > 0)
+        {
+          int64_t output_pts_ms = pkt->pts == AV_NOPTS_VALUE
+                                      ? -1
+                                      : av_rescale_q(pkt->pts, out_stream->time_base, AV_TIME_BASE_Q) / 1000;
+          int64_t output_dts_ms = pkt->dts == AV_NOPTS_VALUE
+                                      ? -1
+                                      : av_rescale_q(pkt->dts, out_stream->time_base, AV_TIME_BASE_Q) / 1000;
+          LOG_DEBUG("C-SEEK", "passthrough mux-video-packet id=%llu target_ms=%lld input_pts=%lld input_dts=%lld input_tb=%d/%d output_pts_ms=%lld output_dts_ms=%lld output_tb=%d/%d keyframe=%d remaining=%d",
+                    (unsigned long long)seek_output_diag_id, (long long)seek_output_diag_target_ms,
+                    (long long)diagnostic_input_pts, (long long)diagnostic_input_dts,
+                    in_stream->time_base.num, in_stream->time_base.den,
+                    (long long)output_pts_ms, (long long)output_dts_ms,
+                    out_stream->time_base.num, out_stream->time_base.den,
+                    (pkt->flags & AV_PKT_FLAG_KEY) != 0, seek_output_diag_remaining - 1);
+          if (--seek_output_diag_remaining == 0)
+          {
+            seek_output_diag_id = 0;
+            seek_output_diag_target_ms = -1;
+          }
         }
 
         *last_dts_ptr = pkt->dts;
