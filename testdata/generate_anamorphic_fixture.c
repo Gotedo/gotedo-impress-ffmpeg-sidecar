@@ -81,7 +81,7 @@ int main(int argc, char **argv)
   encoder->framerate = (AVRational){10, 1};
   encoder->sample_aspect_ratio = (AVRational){32, 27};
   encoder->bit_rate = 300000;
-  encoder->gop_size = 10;
+  encoder->gop_size = 60;
   encoder->max_b_frames = 0;
   if (format->oformat->flags & AVFMT_GLOBALHEADER)
   {
@@ -128,7 +128,7 @@ int main(int argc, char **argv)
     goto cleanup;
   }
 
-  for (int index = 0; index < 40; index++)
+  for (int index = 0; index < 80; index++)
   {
     if (av_frame_make_writable(frame) < 0)
     {

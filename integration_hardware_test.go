@@ -8,6 +8,7 @@ import (
 	"image/jpeg"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -414,6 +415,64 @@ func TestIntegration_PassthroughSeekPreservesMSETimeline(t *testing.T) {
 		}
 		if !videoOriginPreserved || !audioOriginPreserved {
 			t.Fatalf("seek fragments did not preserve both absolute track decode origins (video=%t audio=%t): tfdt values=%v", videoOriginPreserved, audioOriginPreserved, decodeTimes)
+		}
+	}
+}
+
+// TestIntegration_PassthroughFragmentsHonorDuration bounds MSE delivery gaps
+// for long-GOP inputs while retaining the existing fragmented MP4 timeline.
+func TestIntegration_PassthroughFragmentsHonorDuration(t *testing.T) {
+	client, _, cleanup := setupRealHardwareTestServer(t)
+	defer cleanup()
+
+	mediaPath, err := filepath.Abs("testdata/anamorphic_720x480_sar_32_27.mp4")
+	if err != nil {
+		t.Fatalf("resolve long-GOP fixture path: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	targetID := "passthrough-fragment-duration-test"
+	stream, err := client.StartStream(ctx, &proto.StreamRequest{
+		TargetId:         targetID,
+		FilePath:         mediaPath,
+		StreamMode:       proto.StreamMode_passthrough,
+		Container:        proto.PassthroughContainerFormat_CONTAINER_FMP4,
+		ProcessingPolicy: proto.ProcessingPolicy_PROCESSING_ALLOW_CPU,
+	})
+	if err != nil {
+		t.Fatalf("start long-GOP passthrough stream: %v", err)
+	}
+	defer func() {
+		_, _ = client.ControlStream(context.Background(), &proto.ControlRequest{
+			TargetId: targetID,
+			Action:   proto.ControlRequest_STOP,
+		})
+	}()
+
+	var presentationTimes []float64
+	for {
+		message, recvErr := stream.Recv()
+		if recvErr != nil {
+			t.Fatalf("receive long-GOP fMP4 stream: %v", recvErr)
+		}
+		pts := message.GetPts()
+		if len(presentationTimes) == 0 || math.Abs(pts-presentationTimes[len(presentationTimes)-1]) > 0.01 {
+			presentationTimes = append(presentationTimes, pts)
+		}
+		if message.GetIsEof() {
+			break
+		}
+	}
+
+	if len(presentationTimes) < 5 {
+		t.Fatalf("long-GOP stream delivered only %d distinct presentation times; want frequent fragments: %v", len(presentationTimes), presentationTimes)
+	}
+	for index := 1; index < len(presentationTimes); index++ {
+		gap := presentationTimes[index] - presentationTimes[index-1]
+		if gap > 2.5 {
+			t.Fatalf("long-GOP fragment delivery gap was %.3fs between %.3fs and %.3fs; want at most 2.5s: %v",
+				gap, presentationTimes[index-1], presentationTimes[index], presentationTimes)
 		}
 	}
 }

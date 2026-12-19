@@ -2788,6 +2788,8 @@ static int write_to_memory_cb(void *opaque, const uint8_t *buf, int buf_size)
   return buf_size;
 }
 
+#define MSE_FRAGMENT_DURATION_US 1000000LL
+
 /**
  * Allocates and initializes an in-memory output Format Context for either
  * Fragmented MP4 (fMP4) or WebM Cluster streaming without disk I/O.
@@ -2839,6 +2841,8 @@ int init_passthrough_muxer(AVFormatContext **out_fmt_ctx, TranscodeContext *tx_c
     // Configure fMP4 fragment flags required for MSE compatibility and delayed moov writing
     av_opt_set((*out_fmt_ctx)->priv_data, "movflags",
                "empty_moov+delay_moov+default_base_moof+frag_keyframe+separate_moof+negative_cts_offsets+omit_tfhd_offset", 0);
+    // Bound fragment latency even when source keyframes are several seconds apart.
+    av_opt_set_int((*out_fmt_ctx)->priv_data, "frag_duration", MSE_FRAGMENT_DURATION_US, 0);
   }
 
   // FORCE SHIFT NEGATIVE PTS/DTS TO ZERO
@@ -2908,6 +2912,13 @@ int write_fmp4_header(AVFormatContext *out_fmt_ctx)
   ret = av_dict_set(&opts, "movflags", "empty_moov+delay_moov+default_base_moof+frag_keyframe+separate_moof+negative_cts_offsets+omit_tfhd_offset", 0);
   if (ret < 0)
   {
+    return ret;
+  }
+
+  ret = av_dict_set_int(&opts, "frag_duration", MSE_FRAGMENT_DURATION_US, 0);
+  if (ret < 0)
+  {
+    av_dict_free(&opts);
     return ret;
   }
 
