@@ -24,6 +24,9 @@ tasks:
       # The task is skipped if this command exits with 0 (i.e., container is running)
       - docker ps -q -f name=^apt-cache-proxy$ -f status=running | grep -q .
     cmds:
+      # Fail before touching the proxy container or image if the daemon is down.
+      - docker info
+
       # 1. Remove any stopped or dead container with this name to avoid conflicts
       - docker rm -f apt-cache-proxy 2>/dev/null || true
 
@@ -54,16 +57,10 @@ tasks:
     # Always invoke BuildKit so Dockerfile/toolchain changes are detected.
     # BuildKit's inline/local caches still reuse the expensive toolchain layers.
     cmds:
-      - cmd: powershell -NoProfile -Command "if (-not (docker buildx ls | Select-String 'ffmpeg-builder')) { docker buildx create --use --driver docker-container --name ffmpeg-builder --bootstrap } else { docker buildx use ffmpeg-builder }"
+      - cmd: powershell -NoProfile -Command "Remove-Item Env:GOOS,Env:GOARCH,Env:CC,Env:CXX -ErrorAction SilentlyContinue; $env:CGO_ENABLED = '0'; go run '{{.TASKFILE_DIR | toSlash}}/scripts/ensure_buildx_builder.go' ffmpeg-builder"
         platforms: [windows]
-      - cmd: |
-          if ! docker buildx ls | grep -q "ffmpeg-builder"; then
-            docker buildx create --use --driver docker-container --name ffmpeg-builder --bootstrap
-          else
-            docker buildx use ffmpeg-builder
-          fi
+      - cmd: env -u GOOS -u GOARCH -u CC -u CXX CGO_ENABLED=0 go run "{{.TASKFILE_DIR | toSlash}}/scripts/ensure_buildx_builder.go" ffmpeg-builder
         platforms: [linux, darwin]
-      - docker buildx use ffmpeg-builder
       # Build the compiler-toolchain runner image using our local Dockerfile
       - |
         docker buildx build --progress=plain \
