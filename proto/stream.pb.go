@@ -917,7 +917,7 @@ type ControlRequest struct {
 	TargetId      string                 `protobuf:"bytes,1,opt,name=target_id,json=targetId,proto3" json:"target_id,omitempty"`
 	Action        ControlRequest_Action  `protobuf:"varint,2,opt,name=action,proto3,enum=ffmpeg.ControlRequest_Action" json:"action,omitempty"`
 	SeekSeconds   float32                `protobuf:"fixed32,3,opt,name=seek_seconds,json=seekSeconds,proto3" json:"seek_seconds,omitempty"` // Only used if action == SEEK
-	SeekId        uint64                 `protobuf:"varint,4,opt,name=seek_id,json=seekId,proto3" json:"seek_id,omitempty"`
+	SeekId        uint64                 `protobuf:"varint,4,opt,name=seek_id,json=seekId,proto3" json:"seek_id,omitempty"`                 // Player correlation ID for the active seek
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2012,7 +2012,8 @@ const file_proto_stream_proto_rawDesc = "" +
 	"\x0eControlRequest\x12\x1b\n" +
 	"\ttarget_id\x18\x01 \x01(\tR\btargetId\x125\n" +
 	"\x06action\x18\x02 \x01(\x0e2\x1d.ffmpeg.ControlRequest.ActionR\x06action\x12!\n" +
-	"\fseek_seconds\x18\x03 \x01(\x02R\vseekSeconds\x12\x17\n\aseek_id\x18\x04 \x01(\x04R\x06seekId\"b\n" +
+	"\fseek_seconds\x18\x03 \x01(\x02R\vseekSeconds\x12\x17\n" +
+	"\aseek_id\x18\x04 \x01(\x04R\x06seekId\"b\n" +
 	"\x06Action\x12\b\n" +
 	"\x04PLAY\x10\x00\x12\t\n" +
 	"\x05PAUSE\x10\x01\x12\b\n" +

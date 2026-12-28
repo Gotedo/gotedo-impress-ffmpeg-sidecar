@@ -297,8 +297,39 @@ mediaSource.addEventListener('sourceopen', () => {
 Before building, ensure your host system has the following installed:
 
 1. **Docker** (Desktop or Engine) with **Buildx support** enabled.
-2. **Go (v1.18 or later)** (to compile the task runner locally).
+2. **Go (v1.25.4 or later)** (matching `go.mod`, to compile the task runner and host tools locally).
 3. **Hardware virtualization** enabled in your BIOS/OS (required by Docker).
+
+### Protocol compiler ownership
+
+`task generate:proto` installs and uses the sidecar's own host compiler before
+generating Go stubs. When called from Impress, use
+`task build:generate_ffmpeg_sidecar_proto`. A system `protoc` installation is not
+required or consulted.
+
+The compiler is pinned to **35.1**, matching the checked-in generated sources.
+The installer downloads the matching host ZIP from the [official protobuf
+release](https://github.com/protocolbuffers/protobuf/releases/tag/v35.1), verifies
+its pinned SHA-256 digest, and installs it with its standard `.proto` includes
+under `bin/protoc/35.1/<host-os>-<host-arch>/`. macOS and Linux support AMD64 and
+ARM64; Windows AMD64 and ARM64 use the upstream Windows x64 compiler (ARM64
+requires Windows x64 emulation). Selection follows the build host even when
+`GOOS` and `GOARCH` describe a different compilation target.
+
+Healthy cached installations work offline. The installer checks the compiler's
+actual version and every recorded file hash; missing or corrupted files trigger
+a verified replacement. Downloads and compiler validation finish in a temporary
+directory before publication, and failed installation preserves the previous
+directory. Concurrent installers serialize through a per-host lock. If an
+installer is forcibly terminated and leaves a `.install-lock` directory, confirm
+that no installer is running before removing that exact lock and retrying.
+
+The Go plugins remain in the sidecar's `bin/` directory. Run the compiler
+installer's portable regression suite with:
+
+```sh
+go test -race ./scripts/protoc_toolchain
+```
 
 ---
 
