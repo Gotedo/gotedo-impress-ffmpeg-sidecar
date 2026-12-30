@@ -81,7 +81,7 @@ func TestHostArtifacts(t *testing.T) {
 			if !filepath.IsAbs(compiler.directory) || len(compiler.archive.sha256) != 64 {
 				t.Fatal("compiler must have an absolute managed path and a pinned SHA-256")
 			}
-			if parts[0] == "windows" && (compiler.executable != "protoc.exe" || compiler.archive.name != "protoc-35.1-win64.zip") {
+			if parts[0] == "windows" && (compiler.executable != "protoc.exe" || compiler.archive.name != "protoc-37.1-win64.zip") {
 				t.Fatal("Windows must select the executable-bearing win64 archive")
 			}
 		})
@@ -281,7 +281,7 @@ func TestExecutionIgnoresBrokenSystemCompiler(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	localScript := "#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf 'libprotoc 35.1\\n'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"$PROTOC_TEST_ARGS\"\nexit \"${PROTOC_TEST_STATUS:-0}\"\n"
+	localScript := "#!/bin/sh\nif [ \"$1\" = '--version' ]; then printf 'libprotoc 37.1\\n'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"$PROTOC_TEST_ARGS\"\nexit \"${PROTOC_TEST_STATUS:-0}\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "protoc"), []byte(localScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestExecutionIgnoresBrokenSystemCompiler(t *testing.T) {
 	t.Setenv("PROTOC_TEST_SYSTEM", systemMarker)
 
 	version, err := compilerOutputVersion(context.Background(), filepath.Join(bin, "protoc"))
-	if err != nil || version != "libprotoc 35.1" {
+	if err != nil || version != "libprotoc 37.1" {
 		t.Fatalf("local version = %q, %v", version, err)
 	}
 	if err := compiler.execute(context.Background(), []string{"--descriptor_set_out=a path with spaces", "file.proto"}); err != nil {
@@ -318,5 +318,37 @@ func TestExecutionIgnoresBrokenSystemCompiler(t *testing.T) {
 	var exitError *exec.ExitError
 	if err := compiler.execute(context.Background(), nil); !errors.As(err, &exitError) || exitError.ExitCode() != 23 {
 		t.Fatalf("compiler failure = %v, want exit code 23", err)
+	}
+}
+
+// TestCachedGoPluginVersionGate checks actual executable execution: a cached old
+// plugin must fail Task's status check even though its file is present.
+func TestCachedGoPluginVersionGate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell executable fixture requires Unix; Windows path selection is separately covered")
+	}
+	root := filepath.Join(t.TempDir(), "sidecar with spaces")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	executable := filepath.Join(root, "bin", "protoc-gen-go")
+	ctx := context.Background()
+	if err := checkGoPlugin(ctx, root, "v1.36.12", compilerOutputVersion); err == nil {
+		t.Fatal("missing plugin accepted")
+	}
+	for _, version := range []string{"v1.36.11", "v1.36.12"} {
+		if err := os.WriteFile(executable, []byte("#!/bin/sh\nprintf 'protoc-gen-go "+version+"\\n'\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		err := checkGoPlugin(ctx, root, "v1.36.12", compilerOutputVersion)
+		if (err == nil) != (version == "v1.36.12") {
+			t.Fatalf("version %s: %v", version, err)
+		}
+	}
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\nexit 7\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkGoPlugin(ctx, root, "v1.36.12", compilerOutputVersion); err == nil {
+		t.Fatal("broken plugin accepted")
 	}
 }

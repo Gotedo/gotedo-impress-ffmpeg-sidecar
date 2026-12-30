@@ -503,6 +503,10 @@ tasks:
     desc: "Installs host-native protoc Go plugins into this Taskfile's bin/"
     run: once
     internal: true
+    env:
+      GOOS: ''
+      GOARCH: ''
+      CGO_ENABLED: '0'
     cmds:
       - cmd: powershell.exe -NoProfile -Command "New-Item -ItemType Directory -Force -Path '{{joinPath .TASKFILE_DIR "bin"}}' | Out-Null"
         platforms: [windows]
@@ -517,7 +521,7 @@ tasks:
           go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
     dir: '{{.TASKFILE_DIR}}'
     status:
-      - test -f '{{joinPath .TASKFILE_DIR "bin" (print "protoc-gen-go" exeExt)}}'
+      - go run '{{.TASKFILE_DIR}}/scripts/protoc_toolchain/main.go' check-go-plugin '{{.TASKFILE_DIR}}' '{{.PROTOC_GEN_GO_VERSION}}'
       - test -f '{{joinPath .TASKFILE_DIR "bin" (print "protoc-gen-go-grpc" exeExt)}}'
 
   generate:proto:
