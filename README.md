@@ -307,11 +307,11 @@ generating Go stubs. When called from Impress, use
 `task build:generate_ffmpeg_sidecar_proto`. A system `protoc` installation is not
 required or consulted.
 
-The compiler is pinned to **35.1**, matching the checked-in generated sources.
+The compiler is pinned to **37.1**, matching the checked-in generated sources.
 The installer downloads the matching host ZIP from the [official protobuf
-release](https://github.com/protocolbuffers/protobuf/releases/tag/v35.1), verifies
+release](https://github.com/protocolbuffers/protobuf/releases/tag/v37.1), verifies
 its pinned SHA-256 digest, and installs it with its standard `.proto` includes
-under `bin/protoc/35.1/<host-os>-<host-arch>/`. macOS and Linux support AMD64 and
+under `bin/protoc/37.1/<host-os>-<host-arch>/`. macOS and Linux support AMD64 and
 ARM64; Windows AMD64 and ARM64 use the upstream Windows x64 compiler (ARM64
 requires Windows x64 emulation). Selection follows the build host even when
 `GOOS` and `GOARCH` describe a different compilation target.
@@ -324,7 +324,7 @@ directory. Concurrent installers serialize through a per-host lock. If an
 installer is forcibly terminated and leaves a `.install-lock` directory, confirm
 that no installer is running before removing that exact lock and retrying.
 
-The Go plugins remain in the sidecar's `bin/` directory. Run the compiler
+The Go plugins remain in the sidecar's `bin/` directory. `protoc-gen-go` is pinned to **v1.36.12**, matching the Go protobuf runtime. Installation checks execute `--version`, so an existing older binary is replaced rather than silently downgrading generated files. Run the compiler
 installer's portable regression suite with:
 
 ```sh

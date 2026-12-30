@@ -25,7 +25,7 @@ import (
 )
 
 // compilerVersion matches the compiler recorded in the checked-in Go stubs.
-const compilerVersion = "35.1"
+const compilerVersion = "37.1"
 
 const releaseURL = "https://github.com/protocolbuffers/protobuf/releases/download/v" + compilerVersion
 
@@ -39,16 +39,16 @@ type compilerArchive struct {
 	sha256 string
 }
 
-// compilerArchives comes from the official v35.1 release asset digests. Windows
+// compilerArchives comes from the official v37.1 release asset digests. Windows
 // ARM64 uses the upstream x64 compiler through Windows' supported x64 emulation;
 // protobuf does not publish a native Windows ARM64 compiler for this release.
 var compilerArchives = map[string]compilerArchive{
-	"darwin/arm64":  {"protoc-35.1-osx-aarch_64.zip", "193289af0470c6a1aada357d4fba0bbf8d78bfaac8b5e42ca30af2ef75583de2"},
-	"darwin/amd64":  {"protoc-35.1-osx-x86_64.zip", "537d73604a344ded6fc94e98e07e529d4fe3e4a0b09e59905353950fafc2a1f7"},
-	"linux/arm64":   {"protoc-35.1-linux-aarch_64.zip", "01bf9d08808c7f96678b63f4bd8efa559bb4f83d5a7a270d5edaf507f9d5d9cf"},
-	"linux/amd64":   {"protoc-35.1-linux-x86_64.zip", "6930ebf62bd4ea607b98fff052596c6ee564b9835b4ce172c75a3f53ae9d91b7"},
-	"windows/amd64": {"protoc-35.1-win64.zip", "5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082"},
-	"windows/arm64": {"protoc-35.1-win64.zip", "5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082"},
+	"darwin/arm64":  {"protoc-37.1-osx-aarch_64.zip", "54960dc0dd71d714d653ec2050bd3f3b0e8393f4c3f174dffc89445e5cee601f"},
+	"darwin/amd64":  {"protoc-37.1-osx-x86_64.zip", "47eb86a5ea0eed207916b81534774ab046036a66c2678cc3c2310c41cda9c2ed"},
+	"linux/arm64":   {"protoc-37.1-linux-aarch_64.zip", "9a7af4dd2e1fbfd72d84cf8c98733198d0aae28966871e57dca5e90236cc7462"},
+	"linux/amd64":   {"protoc-37.1-linux-x86_64.zip", "46f17ec11a31c78aee697c1e588924b8a3c85d72ffbd10690f6b617a331e4bd8"},
+	"windows/amd64": {"protoc-37.1-win64.zip", "45c8ba4bd45cee831504da9a1bd410e5c50e3a48bf658553de5586071e7640c0"},
+	"windows/arm64": {"protoc-37.1-win64.zip", "45c8ba4bd45cee831504da9a1bd410e5c50e3a48bf658553de5586071e7640c0"},
 }
 
 // installationReceipt records verified extracted files so a damaged compiler or
@@ -89,6 +89,12 @@ func main() {
 func run(ctx context.Context, args []string) error {
 	if len(args) < 2 {
 		return errors.New("usage: protoc_toolchain install|check|run <sidecar-directory> [compiler arguments]")
+	}
+	if args[0] == "check-go-plugin" {
+		if len(args) != 3 {
+			return errors.New("usage: protoc_toolchain check-go-plugin <sidecar-directory> <version>")
+		}
+		return checkGoPlugin(ctx, args[1], args[2], compilerOutputVersion)
 	}
 	compiler, err := newToolchain(args[1], runtime.GOOS, runtime.GOARCH)
 	if err != nil {
@@ -388,4 +394,21 @@ func (compiler *toolchain) execute(ctx context.Context, args []string) error {
 	command.Stderr = os.Stderr
 
 	return command.Run()
+}
+
+// checkGoPlugin rejects stale cached generators even when their binary exists.
+// The compiler and plugin both run on the host, never on the cross-build target.
+func checkGoPlugin(ctx context.Context, root, expected string, version func(context.Context, string) (string, error)) error {
+	executable := "protoc-gen-go"
+	if runtime.GOOS == "windows" {
+		executable += ".exe"
+	}
+	output, err := version(ctx, filepath.Join(root, "bin", executable))
+	if err != nil {
+		return err
+	}
+	if output != "protoc-gen-go "+expected {
+		return fmt.Errorf("cached Go generator %q does not match %s", output, expected)
+	}
+	return nil
 }
