@@ -316,6 +316,13 @@ ARM64; Windows AMD64 and ARM64 use the upstream Windows x64 compiler (ARM64
 requires Windows x64 emulation). Selection follows the build host even when
 `GOOS` and `GOARCH` describe a different compilation target.
 
+Every helper invocation, status check, plugin install and protobuf module update
+sets `GOOS`/`GOARCH` from Go's `GOHOSTOS`/`GOHOSTARCH` directly on the command,
+disables CGO and clears target C/C++ compilers. Empty task-level environment
+values are insufficient when an including release exports its target settings.
+Plugin executable suffixes also follow the host. The sidecar build still keeps
+its original target after generation.
+
 Healthy cached installations work offline. The installer checks the compiler's
 actual version and every recorded file hash; missing or corrupted files trigger
 a verified replacement. Downloads and compiler validation finish in a temporary
@@ -330,6 +337,12 @@ installer's portable regression suite with:
 ```sh
 go test -race ./scripts/protoc_toolchain
 ```
+
+With the Task CLI installed, that suite also runs the actual Taskfile through a
+parent exporting Windows AMD64/ARM64 settings. It covers cold and cached paths,
+real Go helper execution and unchanged downstream target values. Only network
+plugin installation is replaced by fixtures in this integration test; absent
+Task is reported as an explicit skip.
 
 ---
 
